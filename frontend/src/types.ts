@@ -6,6 +6,8 @@ export interface StatusResponse {
 }
 
 export interface SessionInfo {
+  current: boolean;
+  revokeId?: string;
   username: string;
   remoteIp: string;
   createdAt: number;

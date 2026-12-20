@@ -1,5 +1,89 @@
 # Changelog
 
+## 2.5 - 2026-12-20
+
+### Server support and upgrade notes
+
+- Added separate jars for Paper 26.3, 26.4 and 26.4.1. The dashboard now recognizes
+  all three targets and distinguishes 26.4 from 26.4.1.
+- Paper 26.3 uses the stable API build 277. The 26.4 and 26.4.1 jars use experimental
+  API builds 71 and 79 respectively. Test these two jars on a staging server first.
+- Kept the existing 1.21.X, 26.1, 26.1.1, 26.1.2 and 26.2 artifacts. Replace the old
+  jar with the single `bwc-2.5-paper-<version>.jar` matching your server and restart.
+  Existing configuration, users and history files require no manual migration.
+
+### Console and dashboard
+
+- Pause live output to inspect a log entry while the server keeps logging. On resume,
+  the browser displays up to the latest 3,000 pending lines.
+- Search visible log text with Ctrl+F or Cmd+F. Enter and Shift+Enter move forward
+  and backward through matches. The counter updates as new lines arrive, old lines
+  leave the buffer or severity filters change.
+- Fixed searches for timestamps, angle brackets and ampersands by matching the
+  original log text. Clearing the console also clears the active match.
+- Improved text contrast, long-line wrapping, keyboard focus and the layout of the
+  header, console controls, session list and audit filters on narrow screens.
+- Added labels for the new controls in all seven interface languages. Reduced
+  animations during large log bursts and respected reduced-motion preferences.
+- Fixed garbled Unicode output captured from standard output and standard error.
+- Cancelled outdated chart requests when switching history ranges. Charts redraw
+  when their dashboard is visible.
+
+### Sessions and audit
+
+- The Sessions tab marks the current session and shows sign-in time, last activity,
+  IP address and time remaining. After confirmation, users can sign out one other
+  session or all other sessions belonging to their account.
+- Added `POST /api/sessions/revoke`. The `X-BWC-Revoke` header accepts a temporary
+  `revokeId` from `GET /api/sessions` or `others`. Session cookies and stored token
+  hashes stay private. Successful revocations produce a `REVOKE` event when auditing is enabled.
+- Added action, username and IP filters alongside free-text search in the audit
+  panel. CSV and JSON exports use the same filters. The table loads up to 300
+  matching entries and exports include up to 500.
+- Debounced audit searches, cancelled superseded requests and paused periodic
+  session and audit refreshes in hidden browser tabs.
+
+### Security
+
+- WebSocket connections now check session validity before sending logs and stats.
+  Passive broadcasts do not extend the idle timeout. Queued actions recheck the
+  session before running on the Minecraft server thread.
+- Masked arguments of recognized BWC user creation and password changes, plus
+  common authentication commands, in BWC command logs, audit output and player
+  history. The browser removes matching saved commands and skips autocomplete
+  and history storage for sensitive arguments.
+- Redaction is best effort. Existing files, custom aliases, Minecraft logs and
+  output from other plugins may still contain credentials.
+- Replaced inline player history handlers with event listeners and restricted
+  scripts to the panel's own origin. Blocked embedded objects and external base URLs.
+- Kept audit events on a single line and escaped spreadsheet formula prefixes in
+  CSV exports. JSON exports retain the original text of those fields.
+
+### Performance and storage
+
+- Kept the latest 10,000 player events in memory. Once the window fills, player
+  summaries update incrementally and the history file is compacted after every
+  500 evictions instead of being rewritten for each event.
+- Switched statistics history to a queue and sampled chart points without copying
+  the entire selected range. Fixed integer overflow for large history windows.
+- Reused unchanged player activity data. The bundled UI opts into
+  `/ws?compactStats=1` and reuses the previous activity fields when the server
+  sends `reuseActivity`. Existing `/ws` clients still receive full snapshots.
+- Deferred offline roster preparation until requested and copied only the requested
+  page. Skipped log serialization when no WebSocket clients are connected.
+- Batched console stream writes and reduced repeated work when rendering logs,
+  grouping player history and reading unfiltered audit entries.
+
+### Build and tests
+
+- Pinned each 26.x module to its own Paper API build. Shared resource preparation
+  and packaging across modules and preserved Java 21 bytecode.
+- Removed stale frontend bundles from incremental builds, duplicate servlet
+  schemas, obsolete IDE-generated POMs and unused frontend code.
+- Expanded automated tests for session revocation and persistence, WebSocket
+  updates, history retention and sampling, command privacy, Unicode output,
+  CSV exports and server version detection.
+
 ## 2.4.11 - 2026-09-17
 
 ### Added

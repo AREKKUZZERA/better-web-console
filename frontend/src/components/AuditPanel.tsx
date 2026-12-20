@@ -3,9 +3,7 @@ import type { AuditEntry } from '../types';
 import { auditExportUrl, getAuditEntries } from '../webconsole/api';
 import { useActivePanel, useWebConsoleLanguage } from './useWebConsoleRuntime';
 
-function auditEntryText(entry: AuditEntry) {
-  return [entry.timestamp, entry.action, entry.username, entry.ip, entry.detail, entry.raw].filter(Boolean).join(' ').toLowerCase();
-}
+const EMPTY_FILTERS = { q: '', username: '', action: '', ip: '' };
 
 const INITIAL_AUDIT_LIMIT = 5;
 
@@ -19,7 +17,8 @@ export function AuditSection({ activeOverride, embedded = false }: AuditSectionP
   const active = activeOverride ?? panelActive;
   const { t } = useWebConsoleLanguage();
   const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [search, setSearch] = useState('');
+  const [filters, setFilters] = useState(EMPTY_FILTERS);
+  const request = useRef<AbortController | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -28,39 +27,46 @@ export function AuditSection({ activeOverride, embedded = false }: AuditSectionP
   const previousTableHeightRef = useRef<number | null>(null);
 
   const loadAudit = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
     try {
-      const data = await getAuditEntries({ q: search.trim(), limit: 300 });
+      const data = await getAuditEntries({ ...filters, limit: 300 }, controller.signal);
+      if (controller.signal.aborted) return;
       setEntries(Array.isArray(data.entries) ? data.entries : []);
-      setLoaded(true);
       setError(false);
     } catch {
+      if (controller.signal.aborted) return;
       setEntries([]);
-      setLoaded(true);
       setError(true);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoaded(true);
+        setLoading(false);
+      }
     }
-  }, [search]);
+  }, [filters]);
 
   useEffect(() => {
     if (!active) return;
-    void loadAudit();
-    const timer = window.setInterval(() => void loadAudit(), 15000);
-    return () => window.clearInterval(timer);
-  }, [active, loadAudit]);
+    const delay = window.setTimeout(loadAudit, filters === EMPTY_FILTERS ? 0 : 300);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadAudit();
+    }, 15000);
+    return () => {
+      window.clearTimeout(delay);
+      window.clearInterval(timer);
+      request.current?.abort();
+    };
+  }, [active, filters, loadAudit]);
 
-  const normalizedSearch = search.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (!normalizedSearch) return entries;
-    return entries.filter(entry => auditEntryText(entry).includes(normalizedSearch));
-  }, [entries, normalizedSearch]);
-  const orderedEntries = useMemo(() => filtered.slice().reverse(), [filtered]);
+  const orderedEntries = useMemo(() => entries.slice().reverse(), [entries]);
   const visibleEntryCount = expanded ? orderedEntries.length : Math.min(orderedEntries.length, INITIAL_AUDIT_LIMIT);
   const visibleEntries = orderedEntries.slice(0, visibleEntryCount);
   const canToggleEntries = orderedEntries.length > INITIAL_AUDIT_LIMIT;
 
-  const showTable = !error && filtered.length > 0;
+  const showTable = !error && entries.length > 0;
   const emptyText = error ? t('audit.error') : loading && !loaded ? t('audit.loading') : t('audit.empty');
 
   useLayoutEffect(() => {
@@ -105,13 +111,24 @@ export function AuditSection({ activeOverride, embedded = false }: AuditSectionP
         <section className="players-card">
           <div className="players-card-header">
             <div className="players-card-title" data-i18n="audit.title">{t('audit.title')}</div>
-            <span className="players-card-badge" id="audit-count">{error ? '!' : filtered.length}</span>
+            <span className="players-card-badge" id="audit-count">{error ? '!' : entries.length}</span>
+          </div>
+          <div className="audit-filters">
+            {(['q', 'action', 'username', 'ip'] as const).map(field => {
+              const label = t(field === 'q' ? 'audit.searchPlaceholder' : field === 'username' ? 'audit.user' : 'audit.' + field);
+              return <input key={field} id={field === 'q' ? 'audit-search' : 'audit-' + field} className="player-filter"
+                type="search" aria-label={label} placeholder={label} value={filters[field]}
+                onChange={event => {
+                  setExpanded(false);
+                  setFilters({ ...filters, [field]: event.target.value });
+                }} />;
+            })}
           </div>
           <div className="audit-toolbar">
-            <input id="audit-search" name="auditSearch" className="player-filter" type="search" placeholder={t('audit.searchPlaceholder')} data-i18n-placeholder="audit.searchPlaceholder" value={search} onChange={event => setSearch(event.target.value)} />
-            <button className="alias-run" id="audit-refresh" type="button" data-i18n="audit.refresh" onClick={() => void loadAudit()}>{t('audit.refresh')}</button>
-            <a className="alias-run" href={auditExportUrl('csv', { q: search.trim() })}>CSV</a>
-            <a className="alias-run" href={auditExportUrl('json', { q: search.trim() })}>JSON</a>
+            <button type="button" className="hbtn" disabled={filters === EMPTY_FILTERS} onClick={() => setFilters(EMPTY_FILTERS)}>{t('audit.reset')}</button>
+            <button className="alias-run" id="audit-refresh" type="button" disabled={loading} onClick={() => void loadAudit()}>{t('audit.refresh')}</button>
+            <a className="alias-run" href={auditExportUrl('csv', filters)}>CSV</a>
+            <a className="alias-run" href={auditExportUrl('json', filters)}>JSON</a>
           </div>
           <div className="player-table-wrap audit-table-reveal" ref={tableRevealRef}>
             <table className="audit-table" id="audit-table" style={{ display: showTable ? '' : 'none' }}>

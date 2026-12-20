@@ -1,6 +1,7 @@
 package dev.webconsole.audit;
 
 import dev.webconsole.util.SecureFiles;
+import dev.webconsole.util.CommandPrivacy;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -49,13 +50,13 @@ public class AuditLog {
     public void log(String username, String ip, String action, String detail) {
         String ts   = LocalDateTime.now().format(DT_FMT);
         String line = "[" + ts + "] [" + action + "] " + username + "@" + ip + " :: " + detail;
-        queue.offer(line);
+        queue.offer(line.replace('\r', ' ').replace('\n', ' '));
     }
 
     public void logLogin(String username, String ip)  { log(username, ip, "LOGIN",   "authenticated"); }
     public void logLogout(String username, String ip) { log(username, ip, "LOGOUT",  "session ended"); }
     public void logFailed(String username, String ip) { log(username, ip, "FAIL",    "bad credentials"); }
-    public void logCommand(String username, String ip, String cmd) { log(username, ip, "COMMAND", cmd); }
+    public void logCommand(String username, String ip, String cmd) { log(username, ip, "COMMAND", CommandPrivacy.redactCommand(cmd)); }
     public void logKick(String username, String ip, String target, String reason) {
         log(username, ip, "KICK", "target=" + target + " reason=" + reason);
     }
@@ -72,12 +73,12 @@ public class AuditLog {
         JsonArray arr = new JsonArray();
         if (!logFile.isFile()) return arr;
 
+        boolean filtered = !(blank(query) && blank(action) && blank(username) && blank(ip));
         Deque<String> lines = new ArrayDeque<>(safeLimit);
         try (BufferedReader reader = Files.newBufferedReader(logFile.toPath(), StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                JsonObject parsed = parseLine(line);
-                if (!matches(parsed, query, action, username, ip)) continue;
+                if (filtered && !matches(parseLine(line), query, action, username, ip)) continue;
                 if (lines.size() >= safeLimit) lines.removeFirst();
                 lines.addLast(line);
             }
@@ -99,6 +100,10 @@ public class AuditLog {
             if (json.get(i).isJsonObject()) entries.add(json.get(i).getAsJsonObject());
         }
         return entries;
+    }
+
+    private static boolean blank(String text) {
+        return text == null || text.isBlank();
     }
 
     private boolean matches(JsonObject entry, String query, String action, String username, String ip) {
@@ -130,7 +135,12 @@ public class AuditLog {
         obj.addProperty("action", matcher.group(2));
         obj.addProperty("username", matcher.group(3));
         obj.addProperty("ip", matcher.group(4));
-        obj.addProperty("detail", matcher.group(5));
+        String detail = matcher.group(5);
+        if ("COMMAND".equals(matcher.group(2))) {
+            detail = CommandPrivacy.redactCommand(detail);
+            obj.addProperty("raw", line.substring(0, matcher.start(5)) + detail);
+        }
+        obj.addProperty("detail", detail);
         return obj;
     }
 

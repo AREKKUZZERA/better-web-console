@@ -1,10 +1,6 @@
 package dev.webconsole.web;
 
 import com.google.gson.JsonObject;
-import dev.webconsole.BetterWebConsolePlugin;
-import dev.webconsole.auth.RateLimiter;
-import dev.webconsole.auth.SessionManager;
-import dev.webconsole.util.IpWhitelistChecker;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,14 +9,12 @@ public class WebSocketHandler {
 
     private final Set<ConsoleWebSocket> sockets = ConcurrentHashMap.newKeySet();
 
-    public WebSocketHandler(BetterWebConsolePlugin plugin, SessionManager sessionManager,
-                            RateLimiter rateLimiter, IpWhitelistChecker ipChecker) {}
-
     public void register(ConsoleWebSocket socket)   { sockets.add(socket); }
     public void unregister(ConsoleWebSocket socket) { sockets.remove(socket); }
 
     /** Broadcast a raw log line to all connected clients. */
     public void broadcast(String line) {
+        if (sockets.isEmpty()) return;
         JsonObject msg = new JsonObject();
         msg.addProperty("type", "log");
         msg.addProperty("line", line);
@@ -33,12 +27,35 @@ public class WebSocketHandler {
 
     /** Push updated stats to all connected clients. */
     public void broadcastStats(JsonObject stats) {
-        stats.addProperty("type", "stats");
-        String payload = stats.toString();
-
-        for (ConsoleWebSocket s : sockets) {
-            try { s.sendPayload(payload); } catch (Exception ignored) {}
+        String full = null;
+        String compact = null;
+        for (ConsoleWebSocket socket : sockets) {
+            try {
+                if (socket.canReuseActivity(stats)) {
+                    if (compact == null) compact = statsPayload(stats, true);
+                    socket.sendPayload(compact);
+                } else {
+                    if (full == null) full = statsPayload(stats, false);
+                    socket.sendFullStats(full, stats);
+                }
+            } catch (Exception ignored) {
+                socket.resetActivity();
+            }
         }
+    }
+
+    static String statsPayload(JsonObject stats, boolean reuseActivity) {
+        JsonObject message = new JsonObject();
+        stats.entrySet().forEach(entry -> message.add(entry.getKey(), entry.getValue()));
+        message.addProperty("type", "stats");
+        if (reuseActivity) {
+            message.addProperty("reuseActivity", true);
+            message.remove("playerEvents");
+            message.remove("playerCommands");
+            message.remove("playerActivityDays");
+            message.remove("playerActivitySummary");
+        }
+        return message.toString();
     }
 
     public int getConnectionCount() { return sockets.size(); }

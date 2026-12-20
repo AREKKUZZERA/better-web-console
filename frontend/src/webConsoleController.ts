@@ -2,7 +2,8 @@
 import { getCsrf, getStats, getStatsHistory, getStatus, login, logout } from './webconsole/api';
 import { getHealthReasons, getHealthStatus, renderTopPlayersHtml, renderWorldRows, updateLevelBarElements } from './webconsole/dashboard';
 import { setKpiState, setText, setWidth } from './webconsole/dom';
-import { esc, escRe, fmtBytes, fmtDateTime, fmtDuration, fmtPct, fmtShortDuration } from './webconsole/formatters';
+import { createLogSearch } from './webconsole/logSearch';
+import { esc, fmtBytes, fmtDuration, fmtPct, fmtShortDuration } from './webconsole/formatters';
 import { I18N, LANG_KEY, LANGS } from './webconsole/i18n';
 import { createPlayerActivityController } from './webconsole/playerActivityController';
 let mounted = false;
@@ -17,35 +18,35 @@ export function mountWebConsole() {
 // ── State ──────────────────────────────────────────────────────────────────
 let ws=null, autoScroll=true, lineCount=0;
 let pendingLogLines=[];
-let logFlushScheduled=false;
-let reconnectTimer=null, reconnectDelay=1000, reconnectAttempt=0, manualDisconnect=false;
+let logFlushScheduled=false, paused=false;
+let reconnectTimer=null, reconnectDelay=1000, manualDisconnect=false;
 let statsPollTimer=null, statsPollInFlight=false, lastStatsAt=0;
 let chartsInitialized=false;
 let ChartCtor=null;
 let chartModulePromise=null;
 let cmdHistory=[], histIdx=-1, draft='';
-try{ cmdHistory=JSON.parse(localStorage.getItem('bwc_hist')||'[]'); }catch(_){}
+const privateCommand=/(?:^|&&|->|\brun)\s*\/?(?:[\w.-]+:)?(?:(?:betterwebconsole|bwc|webconsole|bwconsole|betterconsole)\s+(?:adduser|useradd|createuser|setpassword|passwd|password)|login|l|register|reg|changepassword|changepass|unregister)\s+/i;
+try{
+  const saved=JSON.parse(localStorage.getItem('bwc_hist')||'[]');
+  if(Array.isArray(saved)){
+    cmdHistory=saved.filter(cmd=>typeof cmd==='string'&&!privateCommand.test(cmd)).slice(-100);
+    if(cmdHistory.length!==saved.length) localStorage.setItem('bwc_hist',JSON.stringify(cmdHistory));
+  }
+}catch(_){}
 let sessionUser='', sessionStart=Date.now();
-let activeFilters=new Set(['INFO','WARN','WARNING','SEVERE','ERROR']);
-let filterText='';
-let searchQuery='', searchMatches=[], searchIdx=0;
+const activeFilters=new Set(['INFO','WARN','SEVERE']);
 let modalAction=null;
 let acItems=[], acIdx=-1, acReqId=0;
 let tpsChart=null, ramChart=null, playersChart=null, cpuChart=null;
 let chartResizeTimer=null;
 const chartSignatures=new WeakMap();
 let activePanelName='console';
-let lastPlayersStructureSignature='__init__';
-let lastPlayersVisualSignature='__init__';
-let lastWorldFilterSignature='__init__';
-let lastAnimatedPlayersSignature='';
 let currentPlayerList=[];
 let lastStatsData=null;
 let lastStatsHistory=null;
 let statsHistoryRange='1h';
 let lastStatsHistoryFetchAt=0;
-let statsHistoryLoading=false;
-let lastSummarySignature='__init__';
+let historyRequest=null;
 let lastTopPlayersSignature='__init__';
 const panelOrder=['console','dash','players','sessions','config'];
 const MAX_LINES=3000;
@@ -53,13 +54,10 @@ const MAX_LINES=3000;
 // Dashboard counters
 const levelCounts={INFO:0,WARN:0,SEVERE:0,DEBUG:0};
 let sessionErrors=0;
-const activityLog=[];
-const MAX_ACTIVITY=40;
 const healthHistory=[];
 const MAX_HEALTH_HISTORY=12;
 let lastHealthSnapshot=null;
 let currentHealthEvent=null;
-let prevPlayerNames=new Set();
 
 // ── DOM ────────────────────────────────────────────────────────────────────
 const $=id=>document.getElementById(id);
@@ -67,7 +65,9 @@ const loginScreen=$('login-screen'), app=$('app');
 const lu=$('lu'), lp=$('lp'), loginErr=$('login-error'), btnLogin=$('btn-login');
 const sdot=$('sdot'), statusText=$('status-text');
 const output=$('console-output'), cmdInput=$('cmd-input'), btnSend=$('btn-send');
-const scrollAnchor=$('scroll-anchor'), searchInput=$('search-input'), searchCount=$('search-count');
+const scrollAnchor=$('scroll-anchor'), searchInput=$('search-input');
+const logSearch=createLogSearch(output,searchInput);
+const pauseOutput=$('pause-output');
 const acDropdown=$('autocomplete');
 const ulabel=$('ulabel'), svLines=$('sv-lines'), svSession=$('sv-session');
 const svTps=$('sv-tps'), svRam=$('sv-ram'), svPlayers=$('sv-players'), statTpsEl=$('stat-tps');
@@ -85,6 +85,7 @@ function t(key,vars={}){
 const playerActivity=createPlayerActivityController({$,t,getCurrentLang:()=>currentLang});
 function applyTranslations(){
   document.documentElement.lang=currentLang;
+  updatePause();
   [loginLang,appLang].filter(Boolean).forEach(sel=>{ sel.value=currentLang; });
   document.querySelectorAll('[data-i18n]').forEach(el=>{ el.textContent=t(el.dataset.i18n); });
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el=>{ el.placeholder=t(el.dataset.i18nPlaceholder); });
@@ -93,8 +94,6 @@ function applyTranslations(){
   if(state) statusText.textContent=t('status.'+state);
   renderHealthState();
   renderHealthHistory();
-  lastWorldFilterSignature='__lang__';
-  lastSummarySignature='__lang__';
   lastTopPlayersSignature='__lang__';
   playerActivity.invalidateLanguage();
   if(lastStatsData){
@@ -109,7 +108,6 @@ function setLanguage(lang){
   currentLang=lang;
   try{ localStorage.setItem(LANG_KEY,lang); }catch(_){}
   applyTranslations();
-  emitLanguageChange();
 }
 [loginLang,appLang].filter(Boolean).forEach(sel=>sel.addEventListener('change',()=>setLanguage(sel.value)));
 applyTranslations();
@@ -169,12 +167,22 @@ function switchToPanel(name){
   const prevIdx=panelOrder.indexOf(activePanelName);
   const nextIdx=panelOrder.indexOf(name);
   const enterClass=(prevIdx!==-1&&nextIdx<prevIdx)?'enter-from-left':'enter-from-right';
-  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.panel===name));
+  document.querySelectorAll('.tab').forEach(tab=>{
+    const active=tab.dataset.panel===name;
+    tab.classList.toggle('active',active);
+    if(active) tab.setAttribute('aria-current','page');
+    else tab.removeAttribute('aria-current');
+  });
   document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active','enter-from-right','enter-from-left'));
   const nextPanel=$('panel-'+name);
   nextPanel.classList.add('active',enterClass);
   nextPanel.addEventListener('animationend',()=>nextPanel.classList.remove('enter-from-right','enter-from-left'),{once:true});
   activePanelName=name;
+  if(name==='players'){
+    emitPlayersChange(currentPlayerList,lastStatsData?.playerActivitySummary||{},lastStatsData?.offlinePlayerList);
+    playerActivity.renderDays(lastStatsData?.playerActivityDays||[]);
+  }
+  if(name==='console'&&autoScroll) output.scrollTop=output.scrollHeight;
   emitPanelChange(name);
   requestAnimationFrame(()=>{
     if(name==='dash'){ ensureChartsReady(); loadStatsHistory(); }
@@ -183,10 +191,10 @@ function switchToPanel(name){
 }
 
 function staggerAnimate(nodes,step=40){
-  nodes.filter(Boolean).forEach((el,i)=>{
+  if(window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  nodes.filter(Boolean).slice(0,16).forEach((el,i)=>{
     el.classList.remove('ui-enter');
     el.style.setProperty('--delay',`${i*step}ms`);
-    void el.offsetWidth;
     el.classList.add('ui-enter');
     el.addEventListener('animationend',()=>{ el.classList.remove('ui-enter'); el.style.removeProperty('--delay'); },{once:true});
   });
@@ -200,10 +208,7 @@ function animatePanelContent(name){
   if(name==='dash'){ staggerAnimate([...document.querySelectorAll('.dash-grid .kpi'),...document.querySelectorAll('.chart-card'),...document.querySelectorAll('.machine-card')],18); }
 }
 
-function animatePlayersPanel(force=false){
-  const signature=lastPlayersStructureSignature;
-  if(!force&&signature===lastAnimatedPlayersSignature) return;
-  lastAnimatedPlayersSignature=signature;
+function animatePlayersPanel(){
   const nodes=[...document.querySelectorAll('#panel-players .players-card'),...document.querySelectorAll('#player-tbody tr')];
   staggerAnimate(nodes.length?nodes:[$('no-players-msg')],26);
 }
@@ -235,95 +240,82 @@ function filterGroup(lv){
 }
 
 // ── Log line rendering ─────────────────────────────────────────────────────
-function appendLine(raw){
-  lineCount++;
-  svLines.textContent=lineCount;
-  const lv=levelOf(raw);
-  const fg=filterGroup(lv);
-
-  if(fg==='SEVERE'){ levelCounts.SEVERE++; sessionErrors++; const e=$('kpi-errors'); if(e) e.textContent=sessionErrors; pushActivity('err','&#128308;',raw.substring(0,90)); }
-  else if(fg==='WARN'){ levelCounts.WARN++; pushActivity('warn','&#128993;',raw.substring(0,90)); }
-  else if(fg==='INFO') levelCounts.INFO++;
-  else levelCounts.DEBUG++;
+function appendLine(raw,animate){
+  const level=levelOf(raw);
+  const group=filterGroup(level);
+  levelCounts[group]++;
+  if(group==='SEVERE') sessionErrors++;
   const div=document.createElement('div');
-  div.className='log-line '+lv+' log-enter';
+  div.className='log-line '+level+(animate?' log-enter':'');
   div.dataset.raw=raw;
-  let html=raw.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  html=html.replace(/(\[\d{2}:\d{2}:\d{2})/,'<span class="log-ts">$1</span>');
-  if(searchQuery){ const re=new RegExp(escRe(searchQuery),'gi'); html=html.replace(re,m=>'<span class="hl">'+m+'</span>'); }
-  div.innerHTML=html;
-  applyVis(div);
+  div.dataset.group=group;
+  div.hidden=!activeFilters.has(group);
+  logSearch.append(div);
   return div;
 }
 
 function flushLogLines(){
   logFlushScheduled=false;
-  if(!pendingLogLines.length) return;
-
+  if(paused||!pendingLogLines.length) return;
   const fragment=document.createDocumentFragment();
   const lines=pendingLogLines;
   pendingLogLines=[];
-  lines.forEach(raw=>fragment.appendChild(appendLine(raw)));
+  const animate=lines.length<=12;
+  for(const raw of lines) fragment.appendChild(appendLine(raw,animate));
   output.appendChild(fragment);
-
-  while(output.children.length>MAX_LINES) output.removeChild(output.firstChild);
+  while(output.childElementCount>MAX_LINES) output.firstChild.remove();
+  lineCount+=lines.length;
+  svLines.textContent=String(lineCount);
+  setText('kpi-errors',String(sessionErrors));
+  logSearch.flush();
   updateLevelBars();
   if(autoScroll) output.scrollTop=output.scrollHeight;
-  if(pendingLogLines.length) scheduleLogFlush();
 }
 
 function scheduleLogFlush(){
-  if(logFlushScheduled) return;
+  if(paused||logFlushScheduled) return;
   logFlushScheduled=true;
   requestAnimationFrame(flushLogLines);
 }
 
 function enqueueLogLine(raw){
   if(typeof raw!=='string'||!raw) return;
+  if(pendingLogLines.length===MAX_LINES) pendingLogLines.shift();
   pendingLogLines.push(raw);
   scheduleLogFlush();
 }
 
-function applyVis(div){
-  const lv=div.dataset.raw?levelOf(div.dataset.raw):'INFO';
-  const fg=filterGroup(lv);
-  const ok=activeFilters.has(fg);
-  const textOk=!filterText||div.dataset.raw.toLowerCase().includes(filterText);
-  div.style.display=(ok&&textOk)?'':'none';
+function updatePause(){
+  const label=t(paused?'console.resume':'console.pause');
+  pauseOutput.textContent=paused?'▶':'Ⅱ';
+  pauseOutput.title=label;
+  pauseOutput.setAttribute('aria-label',label);
+  pauseOutput.setAttribute('aria-pressed',String(paused));
 }
-
-function reapply(){ output.querySelectorAll('.log-line').forEach(applyVis); }
-
-// ── Search ─────────────────────────────────────────────────────────────────
-function doSearch(){
-  searchQuery=searchInput.value.trim();
-  output.querySelectorAll('.log-line').forEach(div=>{
-    let html=div.dataset.raw.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-    html=html.replace(/(\[\d{2}:\d{2}:\d{2})/,'<span class="log-ts">$1</span>');
-    if(searchQuery){ const re=new RegExp(escRe(searchQuery),'gi'); html=html.replace(re,m=>'<span class="hl">'+m+'</span>'); }
-    div.innerHTML=html;
-  });
-  searchMatches=Array.from(output.querySelectorAll('.hl'));
-  searchCount.textContent=searchMatches.length?t(searchMatches.length>1?'console.matches':'console.match',{count:searchMatches.length}):'';
-  if(searchMatches.length){ searchIdx=0; searchMatches[0].scrollIntoView({block:'center'}); }
-}
-
-searchInput.addEventListener('input',doSearch);
-searchInput.addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&searchMatches.length){ searchIdx=(searchIdx+1)%searchMatches.length; searchMatches[searchIdx].scrollIntoView({block:'center'}); }
+pauseOutput.addEventListener('click',()=>{
+  paused=!paused;
+  updatePause();
+  if(!paused) scheduleLogFlush();
 });
+
 document.addEventListener('keydown',e=>{
-  if((e.ctrlKey||e.metaKey)&&e.key==='f'){ e.preventDefault(); searchInput.focus(); searchInput.select(); }
+  if((e.ctrlKey||e.metaKey)&&e.key==='f'&&sessionUser&&activePanelName==='console'){
+    e.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+  }
 });
 
-// ── Filter toggles ─────────────────────────────────────────────────────────
 document.querySelectorAll('.ftog').forEach(btn=>{
+  btn.setAttribute('aria-pressed',String(btn.classList.contains('active')));
   btn.addEventListener('click',()=>{
-    const lv=btn.dataset.lv;
-    const rel={WARN:['WARN','WARNING'],SEVERE:['SEVERE','ERROR'],DEBUG:['DEBUG','FINE','FINER','FINEST'],INFO:['INFO']}[lv]||[lv];
+    const group=btn.dataset.lv;
     const on=btn.classList.toggle('active');
-    rel.forEach(l=>on?activeFilters.add(l):activeFilters.delete(l));
-    reapply();
+    btn.setAttribute('aria-pressed',String(on));
+    if(on) activeFilters.add(group); else activeFilters.delete(group);
+    for(const row of output.children) if(row.dataset.group===group) row.hidden=!on;
+    if(searchInput.value||output.querySelector('.hl')) logSearch.search();
+    else if(autoScroll) output.scrollTop=output.scrollHeight;
   });
 });
 
@@ -335,16 +327,17 @@ output.addEventListener('scroll',()=>{
 scrollAnchor.addEventListener('click',()=>{ output.scrollTop=output.scrollHeight; autoScroll=true; scrollAnchor.classList.remove('show'); });
 
 // ── FIX #2: WebSocket always connects to the page's own host (no hardcoded URL) ──
-function connectWs(force=false){
-  if(manualDisconnect) return;
-  if(ws&&(ws.readyState===WebSocket.OPEN||ws.readyState===WebSocket.CONNECTING)&&!force) return;
+function connectWs(){
+  if(manualDisconnect||!sessionUser) return;
+  if(ws&&(ws.readyState===WebSocket.OPEN||ws.readyState===WebSocket.CONNECTING)) return;
   clearTimeout(reconnectTimer);
   setStatus('connecting');
   const proto=location.protocol==='https:'?'wss:':'ws:';
   // Always use the same host+port the page was loaded from
-  ws=new WebSocket(proto+'//'+location.host+'/ws');
-  ws.onopen=()=>{ reconnectAttempt=0; reconnectDelay=1000; setStatus('connected'); showToast(t('toast.connected'),'success'); };
+  ws=new WebSocket(proto+'//'+location.host+'/ws?compactStats=1');
+  ws.onopen=()=>{ reconnectDelay=1000; setStatus('connected'); showToast(t('toast.connected'),'success'); };
   ws.onmessage=e=>{
+    if(manualDisconnect||e.target!==ws) return;
     try{
       const msg=JSON.parse(e.data);
       if(msg.type==='log')          enqueueLogLine(msg.line);
@@ -353,25 +346,29 @@ function connectWs(force=false){
       else if(msg.type==='control') handleControl(msg.event);
     }catch(_){}
   };
-  ws.onclose=async()=>{
-    if(manualDisconnect) return;
+  ws.onclose=async event=>{
+    if(manualDisconnect||event.target!==ws) return;
     setStatus('disconnected');
     const authed=await isStillAuthenticated();
+    if(manualDisconnect||event.target!==ws) return;
     if(!authed){ handleControl('SESSION_EXPIRED'); return; }
     showToast(t('toast.lost'),'error');
     scheduleReconnect();
   };
-  ws.onerror=()=>ws.close();
+  ws.onerror=event=>event.target.close();
 }
 
 async function pollStats(){
   if(!sessionUser||manualDisconnect||statsPollInFlight) return;
   if(ws&&ws.readyState===WebSocket.OPEN&&Date.now()-lastStatsAt<4000) return;
   statsPollInFlight=true;
+  const connection=ws;
+  const previousStatsAt=lastStatsAt;
   try{
     const data=await getStats({cache:'no-store'});
-    handleStats(data);
+    if(!manualDisconnect&&connection===ws&&previousStatsAt===lastStatsAt) handleStats(data);
   }catch(e){
+    if(manualDisconnect||connection!==ws) return;
     if(String(e&&e.message||e).startsWith('401')) handleControl('SESSION_EXPIRED');
   }finally{
     statsPollInFlight=false;
@@ -380,7 +377,6 @@ async function pollStats(){
 
 function startStatsPolling(){
   stopStatsPolling();
-  pollStats();
   statsPollTimer=setInterval(pollStats,5000);
 }
 
@@ -394,8 +390,7 @@ function stopStatsPolling(){
 function scheduleReconnect(){
   clearTimeout(reconnectTimer);
   const delay=Math.min(reconnectDelay,10000)+Math.floor(Math.random()*250);
-  reconnectTimer=setTimeout(()=>connectWs(true),delay);
-  reconnectAttempt++;
+  reconnectTimer=setTimeout(()=>connectWs(),delay);
   reconnectDelay=Math.min(Math.round(reconnectDelay*1.7),10000);
 }
 
@@ -405,7 +400,10 @@ async function isStillAuthenticated(){
 }
 
 function handleControl(event){
-  if(event==='SESSION_EXPIRED'){ showToast(t('toast.sessionExpired'),'error'); setTimeout(doLogout,1500); }
+  if(event==='SESSION_EXPIRED'&&!manualDisconnect){
+    showToast(t('toast.sessionExpired'),'error');
+    doLogout(false);
+  }
   else if(event==='RATE_LIMITED') showToast(t('toast.rateLimited'),'warn');
   else if(event==='BLOCKED')      showToast(t('toast.blocked'),'warn');
 }
@@ -476,6 +474,15 @@ function renderHealthHistory(){
 
 function handleStats(data){
   lastStatsAt=Date.now();
+  if(data.reuseActivity){
+    if(!lastStatsData){
+      ws?.send(JSON.stringify({type:'ping_stats'}));
+      return;
+    }
+    for(const field of ['playerEvents','playerCommands','playerActivityDays','playerActivitySummary']){
+      data[field]=lastStatsData[field];
+    }
+  }
   lastStatsData=data;
   lastStatsHistory=mergeLiveStatsHistory(lastStatsHistory,data.statsHistory||statsHistoryFromPayload(data));
   const tps=data.tps||0, ramUsed=data.ramUsed||0, ramMax=data.ramMax||0;
@@ -524,8 +531,8 @@ function handleStats(data){
   if(activePanelName==='dash') loadStatsHistory();
   if(data.system)         handleSystemStats(data.system);
   if(data.playerList!==undefined) updatePlayersState(data.playerList,data.playerActivitySummary||{},data.offlinePlayerList);
-  playerActivity.renderDays(data.playerActivityDays||[]);
-  if(data.playerList===undefined) emitPlayersChange(currentPlayerList,data.playerActivitySummary||{},data.offlinePlayerList);
+  if(activePanelName==='players'&&!data.reuseActivity) playerActivity.renderDays(data.playerActivityDays||[]);
+  if(activePanelName==='players'&&data.playerList===undefined) emitPlayersChange(currentPlayerList,data.playerActivitySummary||{},data.offlinePlayerList);
   renderTopActivePlayers(data.playerActivitySummary||{});
 }
 
@@ -612,17 +619,6 @@ function updateLevelBars(){
   updateLevelBarElements(levelCounts,t);
 }
 
-// ── Activity feed ──────────────────────────────────────────────────────────
-function pushActivity(type,icon,text,html=false){
-  const t=new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-  activityLog.unshift({type,icon,text,html,t});
-  if(activityLog.length>MAX_ACTIVITY) activityLog.pop();
-  renderActivity();
-}
-
-function renderActivity(){
-}
-
 // ── Charts ─────────────────────────────────────────────────────────────────
 function chartSizeMode(){
   const width=window.innerWidth||document.documentElement.clientWidth||1024;
@@ -691,6 +687,14 @@ function mergeLiveStatsHistory(cachedHistory,liveHistory){
     return lastHistoryTimestamp(liveHistory)>lastHistoryTimestamp(cachedHistory)?liveHistory:cachedHistory;
   }
 
+  if(liveTimestamps.length===1&&liveTimestamps[0]>cachedTimestamps.at(-1)){
+    const appended={...cachedHistory,timestamps:cachedTimestamps.concat(liveTimestamps)};
+    for(const field of CHART_HISTORY_FIELDS){
+      appended[field]=(cachedHistory[field]||[]).concat(liveHistory[field]?.[0]);
+    }
+    return normalizeStatsHistory(appended);
+  }
+
   const merged={...cachedHistory,timestamps:cachedTimestamps.slice()};
   CHART_HISTORY_FIELDS.forEach(field=>{
     merged[field]=Array.isArray(cachedHistory[field])?cachedHistory[field].slice():[];
@@ -737,6 +741,7 @@ function normalizeStatsHistory(history){
     if(Number.isFinite(value)&&(cutoff<=0||value>=cutoff)) selected.push(index);
   });
 
+  if(selected.length===timestamps.length) return downsampleStatsHistory(history);
   const filtered={...history,timestamps:selected.map(index=>timestamps[index])};
   CHART_HISTORY_FIELDS.forEach(field=>{
     const values=Array.isArray(history[field])?history[field]:[];
@@ -780,20 +785,15 @@ function statsHistoryFromPayload(data){
   };
 }
 
-function currentStatsHistory(){
-  return mergeLiveStatsHistory(lastStatsHistory,lastStatsData?.statsHistory);
-}
-
 function syncChartsFromStats(){
-  if(!chartsInitialized) return;
-  const history=currentStatsHistory();
+  if(!chartsInitialized||activePanelName!=='dash'||document.hidden) return;
+  const history=lastStatsHistory;
   if(!history) return;
   const timestamps=history.timestamps||[];
   updateChart(tpsChart,     history.tps, timestamps);
   updateChart(ramChart,     history.ram, timestamps);
   updateChart(playersChart, history.players, timestamps);
   updateChart(cpuChart,     history.cpu, timestamps);
-  resizeCharts();
 }
 
 function loadChartsModule(){
@@ -822,23 +822,24 @@ function initCharts(){
 }
 
 function ensureChartsReady(){
-  loadChartsModule().then(()=>initCharts()).catch(()=>{});
+  if(chartsInitialized) syncChartsFromStats();
   initCharts();
-  resizeCharts();
 }
 
 async function loadStatsHistory(force=false){
-  if(statsHistoryLoading) return;
-  if(!force&&Date.now()-lastStatsHistoryFetchAt<30000) return;
-  statsHistoryLoading=true;
+  if(!force&&(historyRequest||Date.now()-lastStatsHistoryFetchAt<30000)) return;
+  historyRequest?.abort();
+  const controller=new AbortController();
+  historyRequest=controller;
   lastStatsHistoryFetchAt=Date.now();
   try{
-    const history=await getStatsHistory(statsHistoryRange);
+    const history=await getStatsHistory(statsHistoryRange,controller.signal);
+    if(controller.signal.aborted) return;
     lastStatsHistory=mergeLiveStatsHistory(history,lastStatsData?.statsHistory||statsHistoryFromPayload(lastStatsData));
     syncChartsFromStats();
   }catch(_){
   }finally{
-    statsHistoryLoading=false;
+    if(historyRequest===controller) historyRequest=null;
   }
 }
 
@@ -862,11 +863,7 @@ if(statsRangeToggle){
 // ── Player list ─────────────────────────────────────────────────────────────
 function updatePlayersState(list,summary={},offlinePlayers){
   currentPlayerList=Array.isArray(list)?list:[];
-  const newNames=new Set(currentPlayerList.map(p=>p.name));
-  newNames.forEach(n=>{ if(!prevPlayerNames.has(n)) pushActivity('join','&#128994;',`<strong class="notranslate" translate="no">${esc(n)}</strong> ${t('players.joined').toLowerCase()}`,true); });
-  prevPlayerNames.forEach(n=>{ if(!newNames.has(n)) pushActivity('leave','&#9899;',`<strong class="notranslate" translate="no">${esc(n)}</strong> ${t('players.left').toLowerCase()}`,true); });
-  prevPlayerNames=newNames;
-  emitPlayersChange(currentPlayerList,summary,offlinePlayers);
+  if(activePanelName==='players') emitPlayersChange(currentPlayerList,summary,offlinePlayers);
 }
 
 function buildOfflinePlayerCommand(action,player,value){
@@ -912,7 +909,6 @@ modalConfirm.addEventListener('click',()=>{
   modal.classList.remove('show');
   const act=modalConfirm.textContent;
   showToast(`${act} ${modalPlayer.value}`,'warn');
-  if(!rawCommand) pushActivity('cmd','&#9889;',`<strong>${esc(act)}</strong> <span class="notranslate" translate="no">${esc(modalPlayer.value)}</span>${value?': '+esc(value):''}`,true);
 });
 modalReason.addEventListener('keydown',e=>{ if(e.key==='Enter') modalConfirm.click(); });
 
@@ -920,7 +916,7 @@ modalReason.addEventListener('keydown',e=>{ if(e.key==='Enter') modalConfirm.cli
 let acTimer=null;
 cmdInput.addEventListener('input',()=>{
   clearTimeout(acTimer); const v=cmdInput.value;
-  if(!v||v.startsWith('!')){ hideAc(); return; }
+  if(!v||v.startsWith('!')||privateCommand.test(v)){ hideAc(); return; }
   acTimer=setTimeout(()=>requestComplete(v),200);
 });
 cmdInput.addEventListener('keydown',e=>{
@@ -931,7 +927,7 @@ cmdInput.addEventListener('keydown',e=>{
   if(e.key==='Enter'){ if(acItems.length&&acIdx>=0){ applyAc(acItems[acIdx]); return; } sendCommand(cmdInput.value); return; }
   if(e.key==='ArrowDown'&&!acItems.length){ histIdx=Math.max(histIdx-1,-1); cmdInput.value=histIdx===-1?draft:(cmdHistory[cmdHistory.length-1-histIdx]||''); }
 });
-function requestComplete(partial){ if(!ws||ws.readyState!==WebSocket.OPEN) return; acReqId++; ws.send(JSON.stringify({type:'complete',partial,reqId:acReqId})); }
+function requestComplete(partial){ if(privateCommand.test(partial)||!ws||ws.readyState!==WebSocket.OPEN) return; acReqId++; ws.send(JSON.stringify({type:'complete',partial,reqId:acReqId})); }
 function handleCompletions(msg){ if(msg.reqId!==acReqId) return; acItems=msg.suggestions||[]; acIdx=-1; renderAc(); }
 function renderAc(){
   if(!acItems.length){ hideAc(); return; }
@@ -948,9 +944,8 @@ function sendCommand(cmd){
   cmd=cmd.trim();
   if(!cmd||!ws||ws.readyState!==WebSocket.OPEN) return;
   ws.send(JSON.stringify({type:'command',command:cmd}));
-  pushActivity('cmd','&#9000;',`<strong>CMD:</strong> ${esc(cmd)}`,true);
   hideAc();
-  if(cmdHistory[cmdHistory.length-1]!==cmd){
+  if(!privateCommand.test(cmd)&&cmdHistory[cmdHistory.length-1]!==cmd){
     cmdHistory.push(cmd);
     if(cmdHistory.length>100) cmdHistory.shift();
     try{ localStorage.setItem('bwc_hist',JSON.stringify(cmdHistory)); }catch(_){}
@@ -976,22 +971,33 @@ window.addEventListener('webconsole:alias-command',event=>{
 $('btn-export').addEventListener('click',()=>window.open('/api/logs/export','_blank'));
 $('btn-clear').addEventListener('click',()=>{
   pendingLogLines=[];
-  output.innerHTML=''; lineCount=0; svLines.textContent='0';
+  output.replaceChildren(); logSearch.search(); lineCount=0; svLines.textContent='0';
   levelCounts.INFO=0; levelCounts.WARN=0; levelCounts.SEVERE=0; levelCounts.DEBUG=0;
   updateLevelBars(); showToast(t('toast.cleared'));
 });
-$('btn-logout').addEventListener('click',doLogout);
-async function doLogout(){
-  manualDisconnect=true; clearTimeout(reconnectTimer);
+$('btn-logout').addEventListener('click',()=>doLogout());
+async function doLogout(notifyServer=true){
+  manualDisconnect=true; clearTimeout(reconnectTimer); clearTimeout(acTimer);
   stopStatsPolling();
+  historyRequest?.abort();
   pendingLogLines=[];
-  try{ await logout(); }catch(_){}
   if(ws) ws.close();
-  app.classList.remove('show'); loginScreen.classList.remove('hide');
+  if(notifyServer){ try{ await logout(); }catch(_){} }
+  app.classList.remove('show'); loginScreen.inert=false; loginScreen.classList.remove('hide');
   lp.value=''; loginErr.textContent='';
   sessionUser=''; cmdInput.disabled=true; btnSend.disabled=true;
-  output.innerHTML=''; lineCount=0;
-  lastPlayersStructureSignature='__init__'; lastPlayersVisualSignature='__init__';
+  output.replaceChildren(); searchInput.value=''; logSearch.search();
+  cmdInput.value=''; draft=''; histIdx=-1; hideAc();
+  lu.focus();
+  paused=false; updatePause(); lineCount=0; svLines.textContent='0';
+  sessionErrors=0;
+  for(const level of Object.keys(levelCounts)) levelCounts[level]=0;
+  updateLevelBars();
+  lastStatsData=null; currentPlayerList=[]; lastStatsHistory=null; lastStatsHistoryFetchAt=0;
+  healthHistory.length=0; currentHealthEvent=null; lastHealthSnapshot=null;
+  emitPlayersChange([],{},[]);
+  renderHealthState(); renderHealthHistory();
+  modal.classList.remove('show');
   playerActivity.reset();
   activePanelName=''; switchToPanel('console');
 }
@@ -1009,9 +1015,9 @@ async function doLogin(){
       lp.value='';
       sessionUser=data.username; sessionStart=Date.now();
       ulabel.textContent=sessionUser;
-      loginScreen.classList.add('hide'); app.classList.add('show');
+      loginScreen.inert=true; loginScreen.classList.add('hide'); app.classList.add('show');
       switchToPanel('console'); animatePanelContent('console');
-      manualDisconnect=false; connectWs(true); startStatsPolling();
+      manualDisconnect=false; connectWs(); startStatsPolling();
     } else {
       loginErr.textContent=data.error||t('login.invalid');
       lp.value=''; lp.focus();
@@ -1034,16 +1040,16 @@ lu.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!lp.value){ e.preventDefa
     if(d.authenticated){
       sessionUser=d.username; sessionStart=Date.now();
       ulabel.textContent=sessionUser;
-      loginScreen.classList.add('hide'); app.classList.add('show');
+      loginScreen.inert=true; loginScreen.classList.add('hide'); app.classList.add('show');
       switchToPanel('console'); animatePanelContent('console');
-      manualDisconnect=false; connectWs(true); startStatsPolling(); return;
+      manualDisconnect=false; connectWs(); startStatsPolling(); return;
     }
   }catch(_){}
   lu.focus();
 })();
 
-window.addEventListener('online',()=>{ if(!manualDisconnect) connectWs(true); });
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&!manualDisconnect&&(!ws||ws.readyState!==WebSocket.OPEN)) connectWs(true); });
+window.addEventListener('online',()=>{ if(!manualDisconnect) connectWs(); });
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&!manualDisconnect&&(!ws||ws.readyState!==WebSocket.OPEN)) connectWs(); });
 window.addEventListener('resize',resizeCharts,{passive:true});
 setInterval(()=>{ if(!manualDisconnect&&(!ws||ws.readyState===WebSocket.CLOSED)) connectWs(); },5000);
 })();

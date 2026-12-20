@@ -31,7 +31,7 @@ public class SecurityHeadersFilter implements Filter {
             res.setHeader("Referrer-Policy", "no-referrer");
             res.setHeader("Content-Security-Policy",
                     "default-src 'self'; " +
-                    "script-src 'self' 'unsafe-inline'; " +
+                    "script-src 'self'; object-src 'none'; base-uri 'self'; " +
                     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
                     "font-src 'self' https://fonts.gstatic.com data:; " +
                     "img-src 'self' data:; " +

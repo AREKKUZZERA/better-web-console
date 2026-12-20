@@ -3,6 +3,7 @@ package dev.webconsole.stats;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.webconsole.config.PluginConfig;
+import dev.webconsole.util.CommandPrivacy;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -15,6 +16,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -41,12 +43,13 @@ public class PlayerActivityStore {
     private final Logger logger;
     private final File file;
     private PluginConfig config;
-    private final List<Entry> entries = new ArrayList<>();
+    private final ArrayDeque<Entry> entries = new ArrayDeque<>();
     private final Map<String, PlayerSummary> cachedPlayers = new HashMap<>();
     private BufferedWriter appendWriter;
     private int cachedJoins;
     private int cachedLeaves;
     private int cachedCommands;
+    private long revision;
     private int writesSinceCompact;
     private int writesSinceFlush;
 
@@ -57,8 +60,8 @@ public class PlayerActivityStore {
         if (!dataFolder.exists() && !dataFolder.mkdirs()) {
             logger.warning("[BWC] Failed to create data folder for player activity history");
         }
-        load();
-        if (trimOldEntries()) compact();
+        boolean loaded = load();
+        if (trimOldEntries() && loaded) compact();
         rebuildSummaryCache();
     }
 
@@ -82,6 +85,10 @@ public class PlayerActivityStore {
         record(TYPE_COMMAND, System.currentTimeMillis(), uuid, playerName, command);
     }
 
+    synchronized long revision() {
+        return revision;
+    }
+
     public synchronized JsonArray recentEventsJson() {
         return recentJson(MAX_EVENT_JSON, TYPE_JOIN, TYPE_LEAVE);
     }
@@ -94,8 +101,8 @@ public class PlayerActivityStore {
         LinkedHashMap<LocalDate, List<Entry>> byDay = new LinkedHashMap<>();
         ZoneId zone = ZoneId.systemDefault();
         int included = 0;
-        for (int i = entries.size() - 1; i >= 0 && included < MAX_ACTIVITY_JSON; i--) {
-            Entry entry = entries.get(i);
+        for (var it = entries.descendingIterator(); it.hasNext() && included < MAX_ACTIVITY_JSON; ) {
+            Entry entry = it.next();
             LocalDate day = Instant.ofEpochMilli(entry.timestamp()).atZone(zone).toLocalDate();
             if (!byDay.containsKey(day) && byDay.size() >= MAX_ACTIVITY_DAYS) continue;
             byDay.computeIfAbsent(day, ignored -> new ArrayList<>()).add(entry);
@@ -152,8 +159,8 @@ public class PlayerActivityStore {
         String normalizedUuid = uuid == null ? "" : uuid.trim();
         String normalizedName = playerName == null ? "" : playerName.trim();
         List<Entry> selected = new ArrayList<>(safeLimit);
-        for (int i = entries.size() - 1; i >= 0 && selected.size() < safeLimit; i--) {
-            Entry entry = entries.get(i);
+        for (var it = entries.descendingIterator(); it.hasNext() && selected.size() < safeLimit; ) {
+            Entry entry = it.next();
             boolean uuidMatch = !normalizedUuid.isBlank() && normalizedUuid.equalsIgnoreCase(entry.uuid());
             boolean nameMatch = !normalizedName.isBlank() && normalizedName.equalsIgnoreCase(entry.playerName());
             if (uuidMatch || nameMatch) selected.add(entry);
@@ -168,8 +175,8 @@ public class PlayerActivityStore {
 
     private JsonArray recentJson(int limit, String... types) {
         List<Entry> selected = new ArrayList<>(Math.min(limit, entries.size()));
-        for (int i = entries.size() - 1; i >= 0 && selected.size() < limit; i--) {
-            Entry entry = entries.get(i);
+        for (var it = entries.descendingIterator(); it.hasNext() && selected.size() < limit; ) {
+            Entry entry = it.next();
             if (matchesType(entry, types)) selected.add(entry);
         }
         JsonArray array = new JsonArray();
@@ -189,18 +196,29 @@ public class PlayerActivityStore {
     private void record(String type, long timestamp, UUID uuid, String playerName, String detail) {
         Entry entry = new Entry(type, timestamp, uuid.toString(), playerName, detail);
         entries.add(entry);
+        revision++;
         addToSummaryCache(entry);
         append(entry);
 
-        writesSinceCompact++;
-        if (trimOldEntries()) {
-            rebuildSummaryCache();
-            compact();
-            writesSinceCompact = 0;
-        } else if (writesSinceCompact >= COMPACT_INTERVAL_WRITES) {
-            compact();
-            writesSinceCompact = 0;
+        if (entries.size() > MAX_STORED_ENTRIES) {
+            removeFromSummaryCache(entries.removeFirst());
+            // Keep the exact window in memory. Batch disk rewrites once the window fills.
+            if (++writesSinceCompact >= COMPACT_INTERVAL_WRITES) {
+                compact();
+                writesSinceCompact = 0;
+            }
         }
+    }
+
+    private void removeFromSummaryCache(Entry entry) {
+        String key = entry.playerKey();
+        PlayerSummary player = cachedPlayers.get(key);
+        switch (entry.type()) {
+            case TYPE_JOIN -> { cachedJoins--; player.joins--; }
+            case TYPE_LEAVE -> { cachedLeaves--; player.leaves--; }
+            case TYPE_COMMAND -> { cachedCommands--; player.commands--; }
+        }
+        if (player.score() == 0) cachedPlayers.remove(key);
     }
 
     private boolean load() {
@@ -285,7 +303,7 @@ public class PlayerActivityStore {
     private boolean trimOldEntries() {
         int extra = entries.size() - MAX_STORED_ENTRIES;
         if (extra <= 0) return false;
-        entries.subList(0, extra).clear();
+        while (entries.size() > MAX_STORED_ENTRIES) entries.removeFirst();
         return true;
     }
 
@@ -319,7 +337,7 @@ public class PlayerActivityStore {
     private void addToSummaryCache(Entry entry) {
         String name = entry.playerName().isBlank() ? "unknown" : entry.playerName();
         String uuid = entry.uuid().isBlank() ? "" : entry.uuid();
-        String key = uuid.isBlank() ? "name:" + name.toLowerCase(Locale.ROOT) : "uuid:" + uuid.toLowerCase(Locale.ROOT);
+        String key = entry.playerKey();
         PlayerSummary player = cachedPlayers.computeIfAbsent(key, ignored -> new PlayerSummary(name, uuid));
         player.name = name;
         if (!uuid.isBlank()) player.uuid = uuid;
@@ -362,6 +380,15 @@ public class PlayerActivityStore {
     }
 
     private record Entry(String type, long timestamp, String uuid, String playerName, String detail) {
+        Entry {
+            if (TYPE_COMMAND.equals(type)) detail = CommandPrivacy.redactCommand(detail);
+        }
+
+        String playerKey() {
+            if (!uuid.isBlank()) return "uuid:" + uuid.toLowerCase(Locale.ROOT);
+            return "name:" + (playerName.isBlank() ? "unknown" : playerName.toLowerCase(Locale.ROOT));
+        }
+
         String toLine() {
             return type + "\t" + timestamp + "\t" + escape(uuid) + "\t" + escape(playerName) + "\t" + escape(detail);
         }

@@ -1,9 +1,11 @@
 package dev.webconsole.console;
 
 import dev.webconsole.web.WebSocketHandler;
+import dev.webconsole.util.CommandPrivacy;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LoggerContext;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
@@ -75,6 +77,7 @@ public class ConsoleLogHandler extends Handler {
         if (line == null) return;
         String cleaned = line.replace("\r", "").stripTrailing();
         if (cleaned.isEmpty()) return;
+        cleaned = CommandPrivacy.redactLog(cleaned);
 
         bufferLock.lock();
         try {
@@ -166,22 +169,30 @@ public class ConsoleLogHandler extends Handler {
         context.updateLoggers();
     }
 
-    private PrintStream createTeePrintStream(PrintStream original) {
+    PrintStream createTeePrintStream(PrintStream original) {
+        var charset = original.charset();
         return new PrintStream(new OutputStream() {
-            private final StringBuilder buffer = new StringBuilder();
+            private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(256);
 
             @Override
             public void write(int b) {
                 original.write(b);
+                if (b == '\n') flushBuffer();
+                else buffer.write(b);
+            }
 
-                char c = (char) b;
-                if (c == '\r') return;
-
-                if (c == '\n') {
+            @Override
+            public void write(byte[] bytes, int offset, int length) {
+                original.write(bytes, offset, length);
+                int start = offset;
+                int end = offset + length;
+                for (int i = start; i < end; i++) {
+                    if (bytes[i] != '\n') continue;
+                    buffer.write(bytes, start, i - start);
                     flushBuffer();
-                } else {
-                    buffer.append(c);
+                    start = i + 1;
                 }
+                buffer.write(bytes, start, end - start);
             }
 
             @Override
@@ -191,12 +202,12 @@ public class ConsoleLogHandler extends Handler {
             }
 
             private void flushBuffer() {
-                if (buffer.isEmpty()) return;
-                String line = buffer.toString();
-                buffer.setLength(0);
+                if (buffer.size() == 0) return;
+                String line = buffer.toString(charset);
+                buffer.reset();
                 publishFormattedLine(line);
             }
-        }, true);
+        }, true, charset);
     }
 
     private String levelName(Level level) {

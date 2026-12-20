@@ -65,7 +65,8 @@ public class ConsoleWebSocketServlet extends JettyWebSocketServlet {
                 return null;
             }
 
-            return new ConsoleWebSocket(plugin, sessionManager, rateLimiter, wsHandler, sessionToken, session);
+            boolean compactStats = "1".equals(req.getHttpServletRequest().getParameter("compactStats"));
+            return new ConsoleWebSocket(plugin, sessionManager, rateLimiter, wsHandler, sessionToken, session, compactStats);
         });
     }
 }

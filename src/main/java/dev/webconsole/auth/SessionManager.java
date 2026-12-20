@@ -14,6 +14,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -58,7 +59,9 @@ public class SessionManager {
         byte[] tokenBytes = new byte[TOKEN_BYTES];
         SECURE_RANDOM.nextBytes(tokenBytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
-        sessions.put(hashToken(token), new Session(username, remoteIp, System.currentTimeMillis()));
+        long now = System.currentTimeMillis();
+        String key = hashToken(token);
+        sessions.put(key, new Session(key, username, remoteIp, now, now));
         persistQuietly();
         return token;
     }
@@ -84,8 +87,7 @@ public class SessionManager {
 
     public void invalidateSession(String token) {
         if (token == null) return;
-        sessions.remove(hashToken(token));
-        persistQuietly();
+        if (sessions.remove(hashToken(token)) != null) persistQuietly();
     }
 
     public void invalidateAllSessions(String username) {
@@ -99,12 +101,33 @@ public class SessionManager {
         return sessions.size();
     }
 
-    public JsonArray sessionsJson() {
+    /** Passive WebSocket traffic must never extend the idle timeout. */
+    public boolean isActive(Session session) {
+        return session != null && sessions.get(session.key) == session && !isExpired(session, System.currentTimeMillis());
+    }
+
+    public int revokeOtherSessions(Session current, String target) {
+        if (!isActive(current) || target == null || target.isBlank()) return 0;
+        int removed = 0;
+        for (Session candidate : sessions.values()) {
+            if (candidate == current || !candidate.username.equalsIgnoreCase(current.username)) continue;
+            if (!"others".equals(target) && !candidate.id.equals(target)) continue;
+            if (sessions.remove(candidate.key, candidate)) removed++;
+        }
+        if (removed > 0) persistQuietly();
+        return removed;
+    }
+
+    public JsonArray sessionsJson(Session current) {
         purgeExpired();
         JsonArray arr = new JsonArray();
         long now = System.currentTimeMillis();
         for (Session session : sessions.values()) {
             JsonObject obj = new JsonObject();
+            obj.addProperty("current", session == current);
+            if (session != current && session.username.equalsIgnoreCase(current.username)) {
+                obj.addProperty("revokeId", session.id);
+            }
             obj.addProperty("username", session.getUsername());
             obj.addProperty("remoteIp", session.getRemoteIp());
             obj.addProperty("createdAt", session.getCreatedAt());
@@ -144,7 +167,7 @@ public class SessionManager {
                 long createdAt = parseLong(parts[3], 0L);
                 long lastActivity = parseLong(parts[4], createdAt);
                 if (tokenHash.isBlank() || username.isBlank()) continue;
-                Session session = new Session(username, remoteIp, createdAt, lastActivity);
+                Session session = new Session(tokenHash, username, remoteIp, createdAt, lastActivity);
                 if (isExpired(session, now)) continue;
                 sessions.put(tokenHash, session);
             }
@@ -152,7 +175,7 @@ public class SessionManager {
         }
     }
 
-    private void persistQuietly() {
+    private synchronized void persistQuietly() {
         if (storageFile == null) return;
         try {
             Files.createDirectories(storageFile.getParent());
@@ -170,7 +193,8 @@ public class SessionManager {
             Files.move(tempFile, storageFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             SecureFiles.ownerOnlyFile(storageFile);
             sessions.values().forEach(Session::markPersisted);
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            System.getLogger(SessionManager.class.getName()).log(System.Logger.Level.WARNING, "Cannot persist sessions", e);
         }
     }
 
@@ -246,11 +270,11 @@ public class SessionManager {
         private volatile long lastActivity;
         private volatile long lastPersistedActivity;
 
-        public Session(String username, String remoteIp, long createdAt) {
-            this(username, remoteIp, createdAt, createdAt);
-        }
+        private final String key;
+        private final String id = UUID.randomUUID().toString();
 
-        public Session(String username, String remoteIp, long createdAt, long lastActivity) {
+        private Session(String key, String username, String remoteIp, long createdAt, long lastActivity) {
+            this.key = key;
             this.username = username;
             this.remoteIp = remoteIp == null ? "" : remoteIp;
             this.createdAt = createdAt;

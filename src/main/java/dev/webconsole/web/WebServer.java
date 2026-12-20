@@ -48,7 +48,7 @@ public class WebServer {
         ipWhitelistChecker = new IpWhitelistChecker(config.getIpWhitelist());
         csrfUtil = new CsrfUtil(config.getCsrfSecret());
 
-        wsHandler = new WebSocketHandler(plugin, sessionManager, rateLimiter, ipWhitelistChecker);
+        wsHandler = new WebSocketHandler();
         plugin.getConsoleLogHandler().setWebSocketHandler(wsHandler);
         plugin.getServerStats().setWebSocketHandler(wsHandler);
 

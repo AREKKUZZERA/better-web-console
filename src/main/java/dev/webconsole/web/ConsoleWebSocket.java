@@ -6,6 +6,7 @@ import com.google.gson.JsonParser;
 import dev.webconsole.BetterWebConsolePlugin;
 import dev.webconsole.auth.RateLimiter;
 import dev.webconsole.auth.SessionManager;
+import dev.webconsole.util.CommandPrivacy;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandMap;
@@ -36,22 +37,26 @@ public class ConsoleWebSocket {
     private final String sessionToken;
     private final SessionManager.Session authSession;
 
+    private final boolean compactStats;
+    private volatile JsonObject lastFullStats;
     private Session wsSession;
 
     public ConsoleWebSocket(BetterWebConsolePlugin plugin, SessionManager sessionManager,
                             RateLimiter rateLimiter, WebSocketHandler wsHandler,
-                            String sessionToken, SessionManager.Session authSession) {
+                            String sessionToken, SessionManager.Session authSession, boolean compactStats) {
         this.plugin = plugin;
         this.sessionManager = sessionManager;
         this.rateLimiter = rateLimiter;
         this.wsHandler = wsHandler;
         this.sessionToken = sessionToken;
         this.authSession = authSession;
+        this.compactStats = compactStats;
     }
 
     @OnWebSocketConnect
     public void onConnect(Session session) {
         this.wsSession = session;
+        if (!checkSession()) return;
         wsHandler.register(this);
         for (String line : plugin.getConsoleLogHandler().getBufferedLines()) sendLine(line);
         pushStats();
@@ -71,11 +76,7 @@ public class ConsoleWebSocket {
 
     @OnWebSocketMessage
     public void onMessage(String raw) {
-        if (sessionManager.validateSession(sessionToken) == null) {
-            sendControl("SESSION_EXPIRED");
-            try { wsSession.close(1008, "Session expired"); } catch (Exception ignored) {}
-            return;
-        }
+        if (!checkSession() || sessionManager.validateSession(sessionToken) == null) return;
 
         JsonObject json;
         try { json = JsonParser.parseString(raw).getAsJsonObject(); }
@@ -99,7 +100,7 @@ public class ConsoleWebSocket {
         if (!rateLimiter.allowCommand(sessionToken)) { sendControl("RATE_LIMITED"); return; }
 
         String cmd = json.has("command") ? json.get("command").getAsString().trim() : "";
-        if (cmd.isEmpty() || cmd.length() > 1024) return;
+        if (cmd.isEmpty() || cmd.length() > 1024 || CONTROL_CHARS.matcher(cmd).find()) return;
 
         if (cmd.startsWith("!")) {
             String aliasKey = cmd.substring(1).toLowerCase();
@@ -136,14 +137,15 @@ public class ConsoleWebSocket {
             return;
         }
 
+        String display = CommandPrivacy.redactCommand(toRun);
         if (plugin.getPluginConfig().isLogCommands()) {
-            plugin.getLogger().info("[BWC] Command by '" + authSession.getUsername() + "': " + toRun);
+            plugin.getLogger().info("[BWC] Command by '" + authSession.getUsername() + "': " + display);
         }
 
         runOnMainThread(() -> {
             try {
                 boolean ok = Bukkit.dispatchCommand(Bukkit.getConsoleSender(), toRun);
-                if (!ok) sendLine("[BWC] Unknown command: " + toRun);
+                if (!ok) sendLine("[BWC] Unknown command: " + display);
             } catch (Exception e) {
                 sendLine("[BWC] Error: " + e.getMessage());
                 plugin.getLogger().warning("[BWC] Command error: " + e.getMessage());
@@ -253,8 +255,34 @@ public class ConsoleWebSocket {
 
     public void pushStats() {
         JsonObject stats = plugin.getServerStats().toJson();
-        stats.addProperty("type", "stats");
-        send(stats.toString());
+        // Initial and explicitly requested snapshots are always self-contained.
+        resetActivity();
+        send(WebSocketHandler.statsPayload(stats, false));
+    }
+
+    boolean canReuseActivity(JsonObject stats) {
+        JsonObject previous = lastFullStats;
+        // The collector publishes new immutable arrays whenever either activity cache changes.
+        return compactStats && previous != null
+                && previous.get("playerCommands") == stats.get("playerCommands")
+                && previous.get("playerActivityDays") == stats.get("playerActivityDays");
+    }
+
+    void resetActivity() {
+        lastFullStats = null;
+    }
+
+    void sendFullStats(String payload, JsonObject stats) {
+        if (!checkSession()) return;
+        if (!compactStats) {
+            wsSession.getRemote().sendString(payload, WriteCallback.NOOP);
+            return;
+        }
+        lastFullStats = stats;
+        wsSession.getRemote().sendString(payload, new WriteCallback() {
+            @Override public void writeSuccess() {}
+            @Override public void writeFailed(Throwable cause) { resetActivity(); }
+        });
     }
 
     public void sendLine(String line) {
@@ -275,8 +303,16 @@ public class ConsoleWebSocket {
         send(msg.toString());
     }
 
+    private boolean checkSession() {
+        if (wsSession == null || !wsSession.isOpen()) return false;
+        if (sessionManager.isActive(authSession)) return true;
+        wsHandler.unregister(this);
+        wsSession.close(1008, "Session expired");
+        return false;
+    }
+
     private void send(String text) {
-        if (wsSession == null || !wsSession.isOpen()) return;
+        if (!checkSession()) return;
         wsSession.getRemote().sendString(text, WriteCallback.NOOP);
     }
 
@@ -311,7 +347,9 @@ public class ConsoleWebSocket {
         if (Bukkit.isPrimaryThread()) {
             task.run();
         } else {
-            Bukkit.getScheduler().runTask(plugin, task);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (sessionManager.isActive(authSession)) task.run();
+            });
         }
     }
 }

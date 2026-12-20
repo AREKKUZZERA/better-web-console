@@ -16,10 +16,11 @@ export function createPlayerActivityController({ $, t, getCurrentLang }) {
     if (!eventsBox || !commandsBox) return;
     const safe = Array.isArray(days) ? days : [];
     lastDays = safe;
+    const signature = JSON.stringify(safe);
     ensureInitialDay(safe, item => item.type === 'join' || item.type === 'leave', 'events');
     ensureInitialDay(safe, item => item.type === 'command', 'commands');
-    renderSection(eventsBox, safe, item => item.type === 'join' || item.type === 'leave', t('players.noJoinHistory'), 'events');
-    renderSection(commandsBox, safe, item => item.type === 'command', t('players.noCommands'), 'commands');
+    renderSection(eventsBox, safe, signature, item => item.type === 'join' || item.type === 'leave', t('players.noJoinHistory'), 'events');
+    renderSection(commandsBox, safe, signature, item => item.type === 'command', t('players.noCommands'), 'commands');
   }
 
   function invalidateLanguage() {
@@ -57,8 +58,8 @@ export function createPlayerActivityController({ $, t, getCurrentLang }) {
     return [...set].filter(key => key.startsWith(groupKind + ':')).sort().join(',');
   }
 
-  function renderSection(box, days, predicate, emptyText, groupKind) {
-    const sig = JSON.stringify(days) + '|' + getCurrentLang() + '|' + scopedState(groupKind, expandedDays) + '|' + scopedState(groupKind, expandedGroups) + '|' + scopedState(groupKind, expandedPlayers);
+  function renderSection(box, days, signature, predicate, emptyText, groupKind) {
+    const sig = signature + '|' + getCurrentLang() + '|' + scopedState(groupKind, expandedDays) + '|' + scopedState(groupKind, expandedGroups) + '|' + scopedState(groupKind, expandedPlayers);
     if (sig === lastSectionSignatures[groupKind]) return;
     const animate = lastSectionSignatures[groupKind] !== '__init__';
     lastSectionSignatures[groupKind] = sig;
@@ -158,8 +159,8 @@ export function createPlayerActivityController({ $, t, getCurrentLang }) {
       const hiddenCount = playerGroups.length - visibleGroups.length;
       const collapsed = expandedDays.has(dayScopedKey) ? '' : ' collapsed';
       const encodedKey = encodeURIComponent(key);
-      const moreButton = hiddenCount > 0 || isGroupExpanded ? `<button class="history-more" onclick="toggleActivityGroup('${groupKind}','${encodedKey}')">${isGroupExpanded ? t('players.showLess') : t('players.showMore', { count: hiddenCount })}</button>` : '';
-      return `<div class="history-day${collapsed}" data-day="${esc(key)}" data-day-key="${encodedKey}"><button class="history-day-head" onclick="toggleActivityDay('${groupKind}','${encodedKey}')"><span>${esc(day.label || key)}</span><span>${items.length}</span></button><div class="history-day-body"><div class="history-day-content">${visibleGroups.map(group => renderActivityPlayerGroup(group, groupKind, key, { activityScopedKey: scopedKey, expandedActivityPlayers: expandedPlayers, t })).join('')}${moreButton}</div></div></div>`;
+      const moreButton = hiddenCount > 0 || isGroupExpanded ? `<button class="history-more" type="button">${isGroupExpanded ? t('players.showLess') : t('players.showMore', { count: hiddenCount })}</button>` : '';
+      return `<div class="history-day${collapsed}" data-day="${esc(key)}" data-day-key="${encodedKey}"><button class="history-day-head" type="button" aria-expanded="${!collapsed}"><span>${esc(day.label || key)}</span><span>${items.length}</span></button><div class="history-day-body"><div class="history-day-content">${visibleGroups.map(group => renderActivityPlayerGroup(group, groupKind, key, { activityScopedKey: scopedKey, expandedActivityPlayers: expandedPlayers, t })).join('')}${moreButton}</div></div></div>`;
     }).join('');
     return html || `<div class="history-empty">${emptyText}</div>`;
   }
@@ -180,6 +181,7 @@ export function createPlayerActivityController({ $, t, getCurrentLang }) {
       rerenderLastDays();
       return;
     }
+    day.querySelector('.history-day-head').setAttribute('aria-expanded', String(!isExpanded));
     animateHeight(body, !isExpanded, () => { if (day) day.classList.toggle('collapsed', isExpanded); });
   }
 
@@ -197,13 +199,14 @@ export function createPlayerActivityController({ $, t, getCurrentLang }) {
     const day = box && box.querySelector(`.history-day[data-day-key="${encodedDay}"]`);
     const group = day && [...day.querySelectorAll('.history-player-group')].find(el => {
       const btn = el.querySelector('.history-player-toggle');
-      return btn && btn.getAttribute('onclick') === `toggleActivityPlayer('${groupKind}','${encodedDay}','${encodedPlayer}')`;
+      return btn?.dataset.player === encodedPlayer;
     });
     const items = group && group.querySelector('.history-player-items');
     if (!group || !items) {
       rerenderLastDays();
       return;
     }
+    group.querySelector('.history-player-toggle').setAttribute('aria-expanded', String(!isExpanded));
     animateHeight(items, !isExpanded, () => {
       if (!group) return;
       group.classList.toggle('expanded', !isExpanded);
@@ -213,9 +216,18 @@ export function createPlayerActivityController({ $, t, getCurrentLang }) {
     });
   }
 
-  window.toggleActivityDay = toggleDay;
-  window.toggleActivityGroup = toggleGroup;
-  window.toggleActivityPlayer = togglePlayer;
+  for (const kind of ['events', 'commands']) {
+    const box = $(kind === 'commands' ? 'player-command-history' : 'player-event-history');
+    box?.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      const day = button?.closest('.history-day')?.dataset.dayKey;
+      if (!day) return;
+      if (button.dataset.copyUuid) window.copyPlayerUuid(button.dataset.copyUuid);
+      else if (button.dataset.player) togglePlayer(kind, day, button.dataset.player);
+      else if (button.classList.contains('history-more')) toggleGroup(kind, day);
+      else if (button.classList.contains('history-day-head')) toggleDay(kind, day);
+    });
+  }
 
   return { renderDays, invalidateLanguage, reset };
 }

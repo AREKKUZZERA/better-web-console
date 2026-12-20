@@ -39,12 +39,16 @@ import java.util.regex.Pattern;
  *   GET  /api/audit       - recent audit log entries (auth required)
  *   GET  /api/logs/export - download console log as text file (auth required)
  *   POST /api/login       - authenticate
+ *   POST /api/sessions/revoke - end one or all other sessions of this account
  *   POST /api/logout      - invalidate session
  */
 public class ApiServlet extends HttpServlet {
 
     private static final Gson GSON = new Gson();
     private static final int MAX_BODY_CHARS = 16 * 1024;
+    private static final Pattern SERVER_VERSION = Pattern.compile(
+            "(?:^|MC:\\s*|Minecraft Version\\s+)(\\d+\\.\\d+)(?:\\.(\\d+))?(?!\\d|\\.\\d)",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern USERNAME = Pattern.compile("[a-zA-Z0-9_-]{3,32}");
     private static final Pattern ALIAS_NAME = Pattern.compile("[a-z0-9_-]{1,32}");
 
@@ -98,6 +102,7 @@ public class ApiServlet extends HttpServlet {
         switch (path) {
             case "/login"  -> handleLogin(req, res);
             case "/logout" -> handleLogout(req, res);
+            case "/sessions/revoke" -> handleSessionRevoke(req, res);
             case "/config" -> handleConfigSave(req, res);
             default        -> sendError(res, 404, "Not found");
         }
@@ -163,9 +168,26 @@ public class ApiServlet extends HttpServlet {
 
     private void handleSessions(HttpServletRequest req, HttpServletResponse res) throws IOException {
         res.setContentType("application/json;charset=UTF-8");
-        if (!isAuthenticated(req)) { sendError(res, 401, "Unauthorized"); return; }
+        SessionManager.Session current = sessionManager.validateSession(getSessionCookie(req));
+        if (current == null) { sendError(res, 401, "Unauthorized"); return; }
         JsonObject resp = new JsonObject();
-        resp.add("sessions", sessionManager.sessionsJson());
+        resp.add("sessions", sessionManager.sessionsJson(current));
+        writeJson(res, 200, resp);
+    }
+
+    private void handleSessionRevoke(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        res.setContentType("application/json;charset=UTF-8");
+        SessionManager.Session current = sessionManager.validateSession(getSessionCookie(req));
+        if (current == null) { sendError(res, 401, "Unauthorized"); return; }
+        String target = req.getHeader("X-BWC-Revoke");
+        if (target == null || target.isBlank()) { sendError(res, 400, "Missing target"); return; }
+        int count = sessionManager.revokeOtherSessions(current, target);
+        if (count == 0) { sendError(res, 404, "Session not found"); return; }
+        if (plugin.getPluginConfig().isAuditLog()) {
+            plugin.getAuditLog().log(current.getUsername(), req.getRemoteAddr(), "REVOKE", "sessions=" + count);
+        }
+        JsonObject resp = new JsonObject();
+        resp.addProperty("revoked", count);
         writeJson(res, 200, resp);
     }
 
@@ -529,17 +551,23 @@ public class ApiServlet extends HttpServlet {
         }
     }
 
-    private String detectLine(String version) {
+    static String detectLine(String version) {
         if (version == null) return "unknown";
-        String v = version.toLowerCase(Locale.ROOT);
-        if (v.startsWith("26.2") || v.contains("mc: 26.2") || v.contains("minecraft version 26.2")) return "26.2.X";
-        if (v.startsWith("26.1") || v.contains("mc: 26.1") || v.contains("minecraft version 26.1")) return "26.1.X";
-        if (v.startsWith("1.21") || v.contains("mc: 1.21") || v.contains("minecraft version 1.21")) return "1.21.X";
-        return "unknown";
+        var match = SERVER_VERSION.matcher(version.trim());
+        if (!match.find()) return "unknown";
+        String line = match.group(1);
+        return switch (line) {
+            case "1.21", "26.1", "26.2", "26.3" -> line + ".X";
+            // 26.4 and 26.4.1 ship separate jars with distinct minimum API versions.
+            case "26.4" -> match.group(2) == null ? line : line + "." + match.group(2);
+            default -> "unknown";
+        };
     }
 
-    private String csv(JsonObject obj, String key) {
+    static String csv(JsonObject obj, String key) {
         String value = obj.has(key) ? obj.get(key).getAsString() : "";
+        String trimmed = value.stripLeading();
+        if (!trimmed.isEmpty() && "=+-@".indexOf(trimmed.charAt(0)) >= 0) value = "'" + value;
         return "\"" + value.replace("\"", "\"\"") + "\"";
     }
 

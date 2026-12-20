@@ -6,7 +6,8 @@ Supported server lines:
 
 - Paper/Purpur `1.21` - `1.21.11`: use the `1.21.X` jar.
 - Paper/Purpur `26.1`, `26.1.1`, and `26.1.2`: use the matching versioned jar.
-- Paper/Purpur `26.2`: use the `26.2` jar.
+- Paper/Purpur `26.2` and `26.3`: use the matching versioned jar.
+- Experimental targets `26.4` and `26.4.1`: each jar is built against the corresponding alpha Paper API. Test on a staging server first.
 
 ## Features
 
@@ -15,7 +16,9 @@ Supported server lines:
 - Embedded Jetty web server with one built-in React/Vite web UI.
 - Live console log streaming over WebSocket with buffered history for new sessions.
 - Console command execution through the server command map, including commands from plugins such as CMI.
-- Command history, filtering, log export and clear action in the browser.
+- Command history, severity filters, log export and clear action in the browser.
+- Search visible logs with Ctrl+F or Cmd+F. Enter and Shift+Enter move between matches.
+- Pause the display while inspecting output. The browser keeps the newest 3,000 pending lines, and the server keeps logging.
 - Configurable web aliases through `!alias`, including chained aliases with `&&`.
 - Audit log for auth events, command execution, player actions, config saves and log exports.
 - Searchable audit table with action/user/IP filters and CSV/JSON export.
@@ -35,9 +38,9 @@ Supported server lines:
 - Player list with quick kick, ban, message, gamemode and teleport actions using vanilla/Paper commands.
 - Offline player list loads through a paged API so large player histories do not bloat every stats update.
 - Player profile drawer with UUID, location, gamemode, health and recent activity for online players.
-- Player join/leave and command history grouped by day, retained across the plugin data file lifetime.
+- Player join, leave and command history grouped by day, drawn from the latest 10,000 events.
 - Player activity summaries and top active players in the dashboard.
-- Read-only web sessions panel support for active admin session metadata.
+- Active session list with sign-in time, IP, last activity and time remaining. You can sign out one or all other sessions of your own account. Revocations are recorded as REVOKE when auditing is enabled.
 - Web config editor for aliases, blocked commands, logging and system stats settings.
 
 ### Security
@@ -53,32 +56,33 @@ Supported server lines:
 
 Requirements:
 
-- JDK 25 for the full two-artifact build.
+- JDK 25 for the full build.
 - Maven 3.9+.
 - Node.js 22+ and npm when rebuilding frontend assets from source.
 
-All produced plugin jars use Java 21 bytecode. The 26.1 and 26.2 builds still need a JDK that can read their current Paper APIs during compilation.
+All produced plugin jars use Java 21 bytecode. The 26.x modules compile against pinned Paper API builds using JDK 25.
 Published plugin jars contain prebuilt static frontend assets. Node.js is only needed for source builds.
 
 ```bash
+npm --prefix frontend ci
+npm --prefix frontend run typecheck
 mvn clean package
 ```
 
 Output:
 
 ```text
-target/bwc-2.4.11-paper-1.21.X.jar
-target/bwc-2.4.11-paper-26.1.jar
-target/bwc-2.4.11-paper-26.1.1.jar
-target/bwc-2.4.11-paper-26.1.2.jar
-target/bwc-2.4.11-paper-26.2.jar
+target/bwc-2.5-paper-1.21.X.jar
+target/bwc-2.5-paper-26.1.jar
+target/bwc-2.5-paper-26.1.1.jar
+target/bwc-2.5-paper-26.1.2.jar
+target/bwc-2.5-paper-26.2.jar
+target/bwc-2.5-paper-26.3.jar
+target/bwc-2.5-paper-26.4.jar
+target/bwc-2.5-paper-26.4.1.jar
 ```
 
-Use `bwc-2.4.11-paper-1.21.X.jar` on Paper/Purpur `1.21` through `1.21.11`.
-Use `bwc-2.4.11-paper-26.1.jar` on Paper/Purpur `26.1`.
-Use `bwc-2.4.11-paper-26.1.1.jar` on Paper/Purpur `26.1.1`.
-Use `bwc-2.4.11-paper-26.1.2.jar` on Paper/Purpur `26.1.2`.
-Use `bwc-2.4.11-paper-26.2.jar` on Paper/Purpur `26.2`.
+Install only one jar, matching your server version. The 26.1 variants share a build. The 26.3, 26.4 and 26.4.1 modules compile and test independently with their own `api-version` in `plugin.yml`.
 
 ## First Setup
 
@@ -261,7 +265,7 @@ Player activity history is stored in:
 plugins/Better-WebConsole/player-command-history.tsv
 ```
 
-It stores join/leave events and player-entered slash commands over time. The web UI loads a bounded recent day window so large history files do not flood the browser.
+The in-memory history keeps the last 10,000 join, leave and command events. Disk compaction runs after 500 evictions or at startup when the file exceeds this limit. The web UI loads a bounded recent day window so large history files do not flood the browser.
 
 Use `commands.blocked` to prevent risky commands from web access, for example:
 
@@ -280,7 +284,8 @@ Use an alias by typing `!name` in the web console. Aliases can chain up to 10 co
 - Do not expose `0.0.0.0:4242` directly to the internet unless firewall/IP whitelist/VPN rules are in place.
 - Set `secure-cookies: true` only when users access the panel through HTTPS.
 - Block or avoid destructive commands such as `stop`, `restart`, `op`, `deop`, `ban-ip` and `whitelist`.
-- Player command history can include sensitive commands from other plugins. Restrict panel access to trusted administrators.
+- BWC masks arguments of its user creation and password changes and common login, registration and password commands in its command history and audit output. These commands are excluded from browser history. The console buffer also masks recognizable slash commands and BWC password commands.
+- Redaction is best effort. Other plugins, custom command aliases, existing files and Minecraft logs can still contain secrets. Restrict panel access to trusted administrators and keep secrets out of aliases.
 - Keep aliases short and auditable.
 - Keep `commands.blocked` empty only when every web user is trusted as a full console administrator.
 - Treat machine metrics as operational data: expose the panel only to trusted administrators.

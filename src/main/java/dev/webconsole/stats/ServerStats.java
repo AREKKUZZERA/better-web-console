@@ -21,9 +21,7 @@ import java.lang.management.MemoryUsage;
 import java.lang.management.ThreadMXBean;
 import java.lang.management.GarbageCollectorMXBean;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
 import java.util.Collection;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -39,17 +37,11 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class ServerStats {
 
-    private static final int HISTORY_POINTS = 300; // 300 x 1s = 5 min
     private static final long WORLD_STATS_INTERVAL_MS = 3000L;
 
     private final BetterWebConsolePlugin plugin;
     private final MemoryMXBean memBean = ManagementFactory.getMemoryMXBean();
     private final ThreadMXBean threadBean = ManagementFactory.getThreadMXBean();
-
-    private final Deque<Double> tpsHistory = new ArrayDeque<>(HISTORY_POINTS);
-    private final Deque<Long> ramHistory = new ArrayDeque<>(HISTORY_POINTS);
-    private final Deque<Integer> playersHistory = new ArrayDeque<>(HISTORY_POINTS);
-    private final Deque<Double> cpuHistory = new ArrayDeque<>(HISTORY_POINTS);
 
     private volatile double lastTps = 20.0;
     private volatile long lastRamUsed = 0;
@@ -62,7 +54,6 @@ public class ServerStats {
     private volatile JsonArray lastWorldStats = new JsonArray();
     private volatile JsonArray lastPlayerActivityDays = new JsonArray();
     private volatile JsonObject lastPlayerActivitySummary = new JsonObject();
-    private volatile JsonArray lastKnownPlayerList = new JsonArray();
     private volatile JsonArray lastOfflinePlayerList = new JsonArray();
     private volatile JsonObject lastSnapshot = new JsonObject();
     private volatile WebSocketHandler wsHandler;
@@ -73,6 +64,10 @@ public class ServerStats {
     private long lastBroadcastAt = 0L;
     private long lastSystemStatsAt = 0L;
     private long lastWorldStatsAt = 0L;
+    private long recentRevision = -1;
+    private long groupedRevision = -1;
+    private JsonArray recentEvents;
+    private JsonArray recentCommands;
     private long lastPlayerActivityPayloadAt = 0L;
     private long lastOfflinePlayerPayloadAt = 0L;
     private long lastHistoryRecordAt = 0L;
@@ -154,21 +149,22 @@ public class ServerStats {
         }
 
         if (plugin.getPlayerActivityStore() != null) {
-            refreshPlayerActivityPayloadIfDue(onlineUuids, onlineNames);
             refreshOfflinePlayerPayloadIfDue(onlineUuids, onlineNames);
         }
 
         String normalizedQuery = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         int safeLimit = Math.max(1, Math.min(plugin.getPluginConfig().getOfflinePlayersMaxApiLimit(), limit));
         int safeOffset = Math.max(0, offset);
-        JsonArray allOffline = currentOfflinePlayerList(onlineUuids, onlineNames);
+        JsonArray allOffline = lastOfflinePlayerList;
         JsonArray players = new JsonArray();
         int matched = 0;
 
         for (int i = 0; i < allOffline.size(); i++) {
             JsonObject player = allOffline.get(i).getAsJsonObject();
+            if (onlineUuids.contains(player.get("uuid").getAsString().toLowerCase(Locale.ROOT))
+                    || onlineNames.contains(player.get("name").getAsString().toLowerCase(Locale.ROOT))) continue;
             if (!matchesPlayerQuery(player, normalizedQuery)) continue;
-            if (matched >= safeOffset && players.size() < safeLimit) players.add(player);
+            if (matched >= safeOffset && players.size() < safeLimit) players.add(player.deepCopy());
             matched++;
         }
 
@@ -209,17 +205,15 @@ public class ServerStats {
         double[] tpsArr = Bukkit.getTPS();
         lastTps = tpsArr.length > 0 ? Math.min(20.0, tpsArr[0]) : 20.0;
 
-        long used = memBean.getHeapMemoryUsage().getUsed() / (1024 * 1024);
-        long max = memBean.getHeapMemoryUsage().getMax() / (1024 * 1024);
+        MemoryUsage heap = memBean.getHeapMemoryUsage();
+        long used = heap.getUsed() / (1024 * 1024);
+        long max = heap.getMax() / (1024 * 1024);
         lastRamUsed = used;
         maxRam = max;
 
         lastPlayers = Bukkit.getOnlinePlayers().size();
         collectWorldStatsIfDue();
 
-        addToHistory(tpsHistory, lastTps);
-        addToHistory(ramHistory, lastRamUsed);
-        addToHistory(playersHistory, lastPlayers);
         collectCpuSample();
         collectSystemStatsIfDue();
         long now = System.currentTimeMillis();
@@ -356,7 +350,6 @@ public class ServerStats {
         PluginConfig config = plugin.getPluginConfig();
         if (!config.isSystemStatsEnabled()) {
             lastCpuLoad = 0.0;
-            addToHistory(cpuHistory, lastCpuLoad);
             return;
         }
         try {
@@ -368,7 +361,6 @@ public class ServerStats {
         } catch (Throwable ignored) {
             lastCpuLoad = 0.0;
         }
-        addToHistory(cpuHistory, lastCpuLoad);
     }
 
     private JsonObject buildDiskStats() {
@@ -400,13 +392,8 @@ public class ServerStats {
         if (!signature.equals(lastBroadcastSignature) || now - lastBroadcastAt >= 3000L) {
             lastBroadcastSignature = signature;
             lastBroadcastAt = now;
-            handler.broadcastStats(snapshot.deepCopy());
+            handler.broadcastStats(snapshot);
         }
-    }
-
-    private <T> void addToHistory(Deque<T> deque, T value) {
-        if (deque.size() >= HISTORY_POINTS) deque.pollFirst();
-        deque.addLast(value);
     }
 
     public JsonObject toJson() {
@@ -423,18 +410,15 @@ public class ServerStats {
         // Server uptime in seconds since plugin enable
         obj.addProperty("uptimeSeconds", (System.currentTimeMillis() - startTimeMs) / 1000L);
 
-        obj.add("worlds", lastWorldStats.deepCopy());
+        // Published subtrees are replaced, never mutated. Only API callers need a defensive copy.
+        obj.add("worlds", lastWorldStats);
 
-        obj.add("system", lastSystemStats.deepCopy());
+        obj.add("system", lastSystemStats);
         obj.add("statsHistory", liveStatsHistoryJson());
 
         JsonArray players = new JsonArray();
         Collection<? extends Player> online = Bukkit.getOnlinePlayers();
-        Set<String> onlineUuids = new HashSet<>();
-        Set<String> onlineNames = new HashSet<>();
         for (Player p : online) {
-            onlineUuids.add(p.getUniqueId().toString().toLowerCase(Locale.ROOT));
-            onlineNames.add(p.getName().toLowerCase(Locale.ROOT));
             JsonObject pobj = new JsonObject();
             pobj.addProperty("name", p.getName());
             pobj.addProperty("uuid", p.getUniqueId().toString());
@@ -446,12 +430,19 @@ public class ServerStats {
         }
         obj.add("playerList", players);
 
-        if (plugin.getPlayerActivityStore() != null) {
-            obj.add("playerEvents", plugin.getPlayerActivityStore().recentEventsJson());
-            obj.add("playerCommands", plugin.getPlayerActivityStore().recentCommandsJson());
-            refreshPlayerActivityPayloadIfDue(onlineUuids, onlineNames);
-            obj.add("playerActivityDays", lastPlayerActivityDays.deepCopy());
-            obj.add("playerActivitySummary", lastPlayerActivitySummary.deepCopy());
+        PlayerActivityStore store = plugin.getPlayerActivityStore();
+        if (store != null) {
+            long revision = store.revision();
+            if (recentRevision != revision) {
+                recentEvents = store.recentEventsJson();
+                recentCommands = store.recentCommandsJson();
+                recentRevision = revision;
+            }
+            obj.add("playerEvents", recentEvents);
+            obj.add("playerCommands", recentCommands);
+            if (groupedRevision != revision) refreshPlayerActivityPayloadIfDue(revision);
+            obj.add("playerActivityDays", lastPlayerActivityDays);
+            obj.add("playerActivitySummary", lastPlayerActivitySummary);
         } else {
             obj.add("playerEvents", new JsonArray());
             obj.add("playerCommands", new JsonArray());
@@ -482,34 +473,29 @@ public class ServerStats {
         return history;
     }
 
-    private void refreshPlayerActivityPayloadIfDue(Set<String> onlineUuids, Set<String> onlineNames) {
+    private void refreshPlayerActivityPayloadIfDue(long revision) {
         long now = System.currentTimeMillis();
         if (now - lastPlayerActivityPayloadAt < plugin.getPluginConfig().getPlayerActivityCacheSeconds() * 1000L) return;
         lastPlayerActivityPayloadAt = now;
 
-        JsonArray knownPlayers = plugin.getPlayerActivityStore().knownPlayersJson(onlineUuids, onlineNames);
-        for (int i = 0; i < knownPlayers.size(); i++) {
-            JsonObject known = knownPlayers.get(i).getAsJsonObject();
-            addLuckPermsStatus(known, parseUuid(known.has("uuid") ? known.get("uuid").getAsString() : ""), known.has("name") ? known.get("name").getAsString() : "");
-        }
-
         lastPlayerActivityDays = plugin.getPlayerActivityStore().groupedActivityJson();
         lastPlayerActivitySummary = plugin.getPlayerActivityStore().summaryJson();
-        lastKnownPlayerList = knownPlayers;
+        groupedRevision = revision;
     }
 
-    private void refreshOfflinePlayerPayloadIfDue(Set<String> onlineUuids, Set<String> onlineNames) {
+    private synchronized void refreshOfflinePlayerPayloadIfDue(Set<String> onlineUuids, Set<String> onlineNames) {
         long now = System.currentTimeMillis();
         if (now - lastOfflinePlayerPayloadAt < plugin.getPluginConfig().getOfflinePlayersCacheSeconds() * 1000L) return;
-        lastOfflinePlayerPayloadAt = now;
 
         JsonArray offlinePlayers = new JsonArray();
-        JsonArray knownPlayers = lastKnownPlayerList.deepCopy();
+        JsonArray knownPlayers = plugin.getPlayerActivityStore().knownPlayersJson(onlineUuids, onlineNames);
         Set<String> knownKeys = new HashSet<>();
         for (int i = 0; i < knownPlayers.size(); i++) {
             JsonObject known = knownPlayers.get(i).getAsJsonObject();
             addKnownKeys(knownKeys, known);
-            if (!known.has("online") || !known.get("online").getAsBoolean()) offlinePlayers.add(known);
+            if (known.get("online").getAsBoolean()) continue;
+            addLuckPermsStatus(known, parseUuid(known.get("uuid").getAsString()), known.get("name").getAsString());
+            offlinePlayers.add(known);
         }
 
         for (OfflinePlayer offline : Bukkit.getOfflinePlayers()) {
@@ -527,12 +513,11 @@ public class ServerStats {
             objPlayer.addProperty("lastSeen", offline.getLastSeen());
             objPlayer.addProperty("op", offline.isOp());
             addLuckPermsStatus(objPlayer, offline.getUniqueId(), name);
-            knownPlayers.add(objPlayer);
             offlinePlayers.add(objPlayer);
         }
 
-        lastKnownPlayerList = knownPlayers;
         lastOfflinePlayerList = offlinePlayers;
+        lastOfflinePlayerPayloadAt = now;
     }
 
     private boolean matchesPlayerQuery(JsonObject player, String query) {
@@ -541,20 +526,6 @@ public class ServerStats {
         String uuid = player.has("uuid") ? player.get("uuid").getAsString().toLowerCase(Locale.ROOT) : "";
         String group = player.has("primaryGroup") ? player.get("primaryGroup").getAsString().toLowerCase(Locale.ROOT) : "";
         return name.contains(query) || uuid.contains(query) || group.contains(query);
-    }
-
-    private JsonArray currentOfflinePlayerList(Set<String> onlineUuids, Set<String> onlineNames) {
-        JsonArray filtered = new JsonArray();
-        JsonArray cached = lastOfflinePlayerList;
-        for (int i = 0; i < cached.size(); i++) {
-            JsonObject player = cached.get(i).getAsJsonObject();
-            String uuid = player.has("uuid") ? player.get("uuid").getAsString() : "";
-            String name = player.has("name") ? player.get("name").getAsString() : "";
-            if (!uuid.isBlank() && onlineUuids.contains(uuid.toLowerCase(Locale.ROOT))) continue;
-            if (!name.isBlank() && onlineNames.contains(name.toLowerCase(Locale.ROOT))) continue;
-            filtered.add(player.deepCopy());
-        }
-        return filtered;
     }
 
     private UUID parseUuid(String value) {
@@ -660,16 +631,6 @@ public class ServerStats {
             obj.addProperty("source", "error");
         }
         return obj;
-    }
-
-    private JsonArray toJsonArray(Deque<?> deque) {
-        JsonArray arr = new JsonArray();
-        for (Object v : deque) {
-            if (v instanceof Double d) arr.add(Math.round(d * 10.0) / 10.0);
-            else if (v instanceof Long l) arr.add(l);
-            else if (v instanceof Integer i) arr.add(i);
-        }
-        return arr;
     }
 
     private double percent(double ratio) {

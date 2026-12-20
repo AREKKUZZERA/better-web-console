@@ -11,8 +11,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.ArrayDeque;
 import java.util.logging.Logger;
 
 public class ServerStatsHistoryStore {
@@ -21,7 +20,7 @@ public class ServerStatsHistoryStore {
     private final Logger logger;
     private final File file;
     private PluginConfig config;
-    private final List<Point> points = new ArrayList<>();
+    private final ArrayDeque<Point> points = new ArrayDeque<>();
     private BufferedWriter appendWriter;
     private int writesSinceCompact;
     private int writesSinceFlush;
@@ -42,9 +41,7 @@ public class ServerStatsHistoryStore {
         points.add(point);
         append(point);
 
-        writesSinceCompact++;
-        trimOldPoints();
-        if (writesSinceCompact >= COMPACT_INTERVAL_WRITES) {
+        if (trimOldPoints() && ++writesSinceCompact >= COMPACT_INTERVAL_WRITES) {
             compact();
             writesSinceCompact = 0;
         }
@@ -68,16 +65,22 @@ public class ServerStatsHistoryStore {
         JsonArray cpu = new JsonArray();
 
         long cutoff = cutoffTimestamp(range);
-        List<Point> selected = new ArrayList<>();
-        for (Point point : points) {
-            if (cutoff <= 0L || point.timestamp() >= cutoff) selected.add(point);
+        int selected = points.size();
+        if (cutoff > 0) {
+            selected = 0;
+            for (Point point : points) if (point.timestamp() >= cutoff) selected++;
         }
-
         int maxPoints = config.getStatsHistoryApiMaxPoints();
-        int returnedPoints = Math.min(selected.size(), maxPoints);
-        for (int i = 0; i < returnedPoints; i++) {
-            int sourceIndex = returnedPoints <= 1 ? 0 : (int) Math.round(i * (selected.size() - 1) / (double) (returnedPoints - 1));
-            Point point = selected.get(sourceIndex);
+        int returnedPoints = Math.min(selected, maxPoints);
+        int index = 0;
+        int nextIndex = 0;
+        for (Point point : points) {
+            if (cutoff > 0 && point.timestamp() < cutoff) continue;
+            if (index++ != nextIndex) continue;
+            // Multiply as double: large history windows can overflow a 32-bit product.
+            if (returnedPoints > 1) {
+                nextIndex = (int) Math.round((timestamps.size() + 1.0) * (selected - 1) / (returnedPoints - 1));
+            }
             timestamps.add(point.timestamp());
             tps.add(Math.round(point.tps() * 10.0) / 10.0);
             ram.add(point.ramUsed());
@@ -93,7 +96,7 @@ public class ServerStatsHistoryStore {
         obj.addProperty("storedPoints", points.size());
         obj.addProperty("returnedPoints", timestamps.size());
         obj.addProperty("range", normalizeRange(range));
-        obj.addProperty("downsampleStride", selected.size() <= maxPoints ? 1 : Math.max(1, selected.size() / Math.max(1, maxPoints)));
+        obj.addProperty("downsampleStride", selected <= maxPoints ? 1 : Math.max(1, selected / Math.max(1, maxPoints)));
         return obj;
     }
 
@@ -197,7 +200,7 @@ public class ServerStatsHistoryStore {
     private boolean trimOldPoints() {
         int extra = points.size() - config.getStatsHistoryRetentionPoints();
         if (extra <= 0) return false;
-        points.subList(0, extra).clear();
+        while (points.size() > config.getStatsHistoryRetentionPoints()) points.removeFirst();
         return true;
     }
 

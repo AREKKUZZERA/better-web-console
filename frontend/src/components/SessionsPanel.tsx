@@ -1,41 +1,72 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SessionInfo } from '../types';
-import { getSessions } from '../webconsole/api';
+import { getSessions, revokeSessions } from '../webconsole/api';
 import { fmtDateTime, fmtDuration } from '../webconsole/formatters';
 import { useActivePanel, useWebConsoleLanguage } from './useWebConsoleRuntime';
 import { AuditSection } from './AuditPanel';
 
 export function SessionsPanel() {
   const active = useActivePanel('sessions');
-  const { language, t } = useWebConsoleLanguage();
+  const { t } = useWebConsoleLanguage();
   const [view, setView] = useState<'sessions' | 'audit'>('sessions');
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
 
+  const [revoking, setRevoking] = useState(false);
+  const [notice, setNotice] = useState('');
+  const request = useRef<AbortController | null>(null);
+
   const loadSessions = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
     try {
-      const data = await getSessions();
-      setSessions(Array.isArray(data.sessions) ? data.sessions : []);
-      setLoaded(true);
+      const data = await getSessions(controller.signal);
+      if (controller.signal.aborted) return;
+      setSessions(data.sessions.slice().sort((a, b) => Number(b.current) - Number(a.current) || b.createdAt - a.createdAt));
       setError(false);
     } catch {
+      if (controller.signal.aborted) return;
       setSessions([]);
-      setLoaded(true);
       setError(true);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setLoaded(true);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || view !== 'sessions') return;
     void loadSessions();
-    const timer = window.setInterval(() => void loadSessions(), 10000);
-    return () => window.clearInterval(timer);
-  }, [active, loadSessions]);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadSessions();
+    }, 10000);
+    return () => {
+      window.clearInterval(timer);
+      request.current?.abort();
+      setNotice('');
+    };
+  }, [active, view, loadSessions]);
+
+  async function revoke(target: string, label?: string) {
+    const message = label ? t('sessions.confirm', { target: label }) : t('sessions.others') + '?';
+    if (revoking || !window.confirm(message)) return;
+    setRevoking(true);
+    try {
+      const { revoked } = await revokeSessions(target);
+      setNotice(t('sessions.done', { count: revoked }));
+    } catch {
+      setNotice(t('sessions.failed'));
+    } finally {
+      setRevoking(false);
+      await loadSessions();
+    }
+  }
 
   const showTable = !error && sessions.length > 0;
   const emptyText = error ? t('sessions.error') : loading && !loaded ? t('sessions.loading') : t('sessions.empty');
@@ -53,16 +84,36 @@ export function SessionsPanel() {
             <div className="players-card-title" data-i18n="sessions.active">{t('sessions.active')}</div>
             <span className="players-card-badge" id="sessions-count">{error ? '!' : sessions.length}</span>
           </div>
+          <div className="session-toolbar">
+            <button type="button" className="hbtn" disabled={loading} onClick={() => void loadSessions()}>{t('audit.refresh')}</button>
+            {sessions.some(session => session.revokeId) && (
+              <button type="button" className="hbtn danger" disabled={revoking} onClick={() => void revoke('others')}>{t('sessions.others')}</button>
+            )}
+            <span role="status">{notice}</span>
+          </div>
           <div className="player-table-wrap">
             <table className="sessions-table" id="sessions-table" style={{ display: showTable ? '' : 'none' }}>
-              <thead><tr><th data-i18n="sessions.user">{t('sessions.user')}</th><th data-i18n="sessions.ip">{t('sessions.ip')}</th><th data-i18n="sessions.lastSeen">{t('sessions.lastSeen')}</th><th data-i18n="sessions.expires">{t('sessions.expires')}</th></tr></thead>
+              <thead><tr>
+                {['sessions.user', 'sessions.ip', 'sessions.started', 'sessions.lastSeen', 'sessions.expires', 'players.actions'].map(key =>
+                  <th scope="col" key={key}>{t(key)}</th>
+                )}
+              </tr></thead>
               <tbody id="sessions-tbody">
-                {sessions.map((session, index) => (
-                  <tr key={`${session.username}-${session.remoteIp}-${session.createdAt}-${index}-${language}`}>
-                    <td data-label={t('sessions.user')}>{session.username || ''}</td>
-                    <td data-label={t('sessions.ip')}><span className="session-ip">{session.remoteIp || '--'}</span></td>
-                    <td data-label={t('sessions.lastSeen')}>{fmtDateTime(session.lastSeenAt)}</td>
-                    <td data-label={t('sessions.expires')}>{fmtDuration(session.expiresInSeconds || 0)}</td>
+                {sessions.map(({ username, remoteIp, createdAt, lastSeenAt, expiresInSeconds, current, revokeId }, index) => (
+                  <tr key={revokeId || (current ? 'current' : [username, createdAt, index].join('-'))}>
+                    <td data-label={t('sessions.user')}>{username}</td>
+                    <td data-label={t('sessions.ip')}><span className="session-ip">{remoteIp || '--'}</span></td>
+                    <td data-label={t('sessions.started')}>{fmtDateTime(createdAt)}</td>
+                    <td data-label={t('sessions.lastSeen')}>{fmtDateTime(lastSeenAt)}</td>
+                    <td data-label={t('sessions.expires')}>{fmtDuration(expiresInSeconds)}</td>
+                    <td data-label={t('players.actions')}>
+                      {current ? <span className="session-current">{t('sessions.current')}</span> : revokeId ? (
+                        <button className="hbtn danger" type="button" disabled={revoking}
+                          onClick={() => void revoke(revokeId, username + ' @ ' + remoteIp + ' · ' + fmtDateTime(createdAt))}>
+                          {t('sessions.revoke')}
+                        </button>
+                      ) : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>

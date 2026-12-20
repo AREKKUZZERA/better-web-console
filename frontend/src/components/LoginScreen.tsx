@@ -6,7 +6,7 @@ export function LoginScreen() {
   return (
     <div id="login-screen">
       <div className="lcard">
-        <div className="llogo">&#x2B21; B-WebConsole <small>V2</small></div>
+        <div className="llogo">&#x2B21; B-WebConsole <small>V2.5</small></div>
         <h2 data-i18n="login.title">Sign in</h2>
         <div className="login-lang">
           <select className="lang-select" id="login-lang" name="loginLanguage" aria-label={t('lang.label')}>
